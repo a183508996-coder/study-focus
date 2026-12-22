@@ -1,0 +1,220 @@
+use crate::{
+    bridge::Bridge,
+    materials,
+    study::{self, Action, Phase, Profile, Session, State, Theme},
+};
+use anyhow::Result;
+use image::{Rgba, RgbaImage};
+use serde_json::json;
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+};
+
+const TEST_PASSWORD: &str = "synthetic-password-123";
+
+fn plan() -> Profile {
+    Profile {
+        lesson_minutes: 1,
+        break_minutes: 1,
+        lesson_count: 2,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn strict_actions_require_password_after_reopening() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let current = temp.path().join("current.json");
+    let legacy = temp.path().join("legacy.json");
+    let session = Session::new(plan(), Some(TEST_PASSWORD))?;
+    let state = State {
+        theme: Theme::Dark,
+        session: Some(session),
+        ..Default::default()
+    };
+    study::save_json(&current, &state)?;
+    let bytes = fs::read_to_string(&current)?;
+    assert!(bytes.contains("$argon2id$"));
+    assert!(!bytes.contains(TEST_PASSWORD));
+    let loaded = State::load(&current, &legacy)?;
+    assert_eq!(loaded.theme, Theme::Dark);
+    let mut session = loaded.session.unwrap();
+    for action in [Action::Pause, Action::Stop, Action::Exit] {
+        assert!(session.authorize(action, None).is_err());
+        assert!(session.authorize(action, Some("invalid-password")).is_err());
+        assert!(session.authorize(action, Some(TEST_PASSWORD)).is_ok());
+    }
+    session.paused = true;
+    assert!(session.authorize(Action::Pause, None).is_ok());
+    assert!(session.authorize(Action::Stop, None).is_err());
+    assert!(session.authorize(Action::Exit, None).is_err());
+    assert!(!session.active());
+    Ok(())
+}
+
+#[test]
+fn gentle_pause_rest_and_completion_keep_correct_totals() -> Result<()> {
+    let mut session = Session::new(plan(), None)?;
+    assert!(session.authorize(Action::Pause, None).is_ok());
+    assert!(!session.advance(60.0));
+    assert_eq!(session.phase, Phase::Rest);
+    assert!(!session.active());
+    session.paused = true;
+    assert!(!session.advance(20.0));
+    assert_eq!(session.remaining, 60.0);
+    session.paused = false;
+    assert!(!session.advance(17.0));
+    session.skip_rest();
+    assert!(session.advance(75.0));
+    assert_eq!(session.record.focus_seconds, 120.0);
+    assert_eq!(session.record.break_seconds, 17.0);
+    assert_eq!(session.record.completed_lessons, 2);
+    Ok(())
+}
+
+#[test]
+fn legacy_data_is_read_without_modifying_original() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let old = temp.path().join("study-data-v2.json");
+    let new = temp.path().join("study-data-rust-v3.json");
+    let profile = plan();
+    let record = Session::new(profile.clone(), None)?.record;
+    let bytes = serde_json::to_vec(&json!({
+        "Version":2, "Profiles":[profile], "SelectedProfileId":profile.id,
+        "History":[record], "ShowFloating":true,"FloatingTopmost":false
+    }))?;
+    fs::write(&old, &bytes)?;
+    let mut state = State::load(&new, &old)?;
+    assert_eq!(state.profiles[0].id, profile.id);
+    assert_eq!(state.history[0].status, "Interrupted");
+    assert_eq!(state.theme, Theme::System);
+    state.theme = Theme::Light;
+    study::save_json(&new, &state)?;
+    assert_eq!(fs::read(old)?, bytes);
+    assert_eq!(State::load(&new, &new)?.theme, Theme::Light);
+    Ok(())
+}
+
+#[test]
+fn corrupt_file_never_replaces_healthy_backup() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("data.json");
+    let backup = path.with_extension("json.bak");
+    let state = State::default();
+    study::save_json(&path, &state)?;
+    study::save_json(&path, &state)?;
+    let previous = fs::read(&backup)?;
+    fs::write(&path, b"corrupt")?;
+    let recovered = State::load(&path, &path)?;
+    assert_eq!(recovered.selected_profile_id, state.selected_profile_id);
+    study::save_json(&path, &recovered)?;
+    assert_eq!(fs::read(&backup)?, previous);
+    fs::write(&path, b"corrupt again")?;
+    fs::write(&backup, b"corrupt backup")?;
+    assert!(State::load(&path, &path).is_err());
+    Ok(())
+}
+
+#[test]
+fn website_preflight_preserves_rule_boundaries() {
+    let rules = vec![
+        "example.test".into(),
+        "https://school.test/lesson?id=1".into(),
+    ];
+    for allowed in [
+        "https://www.example.test/",
+        "https://school.test/lesson?id=1#section",
+        "chrome://extensions/",
+    ] {
+        assert!(study::allowed_site(allowed, &rules), "{allowed}");
+    }
+    for forbidden in [
+        "https://example.test.evil.test/",
+        "https://example.test@evil.test/",
+        "https://school.test/lesson?id=11",
+        "http://school.test/lesson?id=1",
+    ] {
+        assert!(!study::allowed_site(forbidden, &rules), "{forbidden}");
+    }
+    assert!(study::normalize_site("https://name:password@example.test/").is_err());
+}
+
+#[test]
+fn bridge_checks_origin_and_token_and_matches_extension_schema() -> Result<()> {
+    let reservation = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = reservation.local_addr()?.port();
+    drop(reservation);
+    let bridge = Bridge::bind(port, "synthetic-token".into())?;
+    bridge.publish(json!({"active":true,"phase":"study","rules":["example.test"]}));
+    let request = |header: &str| -> Result<String> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+        write!(
+            stream,
+            "GET /v1/state?browser=msedge HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{header}\r\n"
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response)
+    };
+    assert!(request("")?.starts_with("HTTP/1.1 401"));
+    assert!(request("Origin: https://example.test\r\n")?.starts_with("HTTP/1.1 403"));
+    let response = request(
+        "Authorization: Bearer synthetic-token\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n",
+    )?;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.contains("\"phase\":\"study\""));
+    assert!(bridge.connected("msedge"));
+    Ok(())
+}
+
+fn export_sample(folder: &std::path::Path, pdf: bool) -> Result<()> {
+    fs::create_dir_all(folder.join("images"))?;
+    let profile = plan();
+    let picture = RgbaImage::from_pixel(240, 1200, Rgba([30, 120, 160, 255]));
+    let mut note = materials::Note::new(&profile, None);
+    note.title = "测试长截图".into();
+    note.body = "学习笔记 <保留原文>\n第二段测试".into();
+    note.tags = vec!["练习".into()];
+    note.source_url = "https://example.test/course?q=1&v=2".into();
+    note.image_file = Some(materials::persist_image(folder, &picture)?);
+    assert!(note.matches("长截图 练习", std::slice::from_ref(&profile)));
+    let mut deleted = note.clone();
+    deleted.id = study::id();
+    deleted.title = "回收站资料".into();
+    deleted.is_deleted = true;
+    let output = folder.join(if pdf { "sample.pdf" } else { "sample.docx" });
+    materials::export(vec![note, deleted], &[profile], folder, &output, pdf)?;
+    let bytes = fs::read(&output)?;
+    assert!(bytes.starts_with(if pdf { b"%PDF-" } else { b"PK" }));
+    if !pdf {
+        let doc = docx_rs::read_docx(&bytes)?;
+        let json = doc.json();
+        assert!(json.contains("学习笔记"));
+        assert!(json.contains("第二段测试"));
+        assert!(!json.contains("回收站资料"));
+    }
+    Ok(())
+}
+
+#[test]
+fn word_exports_readable_content_and_embedded_screenshot() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    export_sample(temp.path(), false)
+}
+
+#[test]
+#[ignore = "requires Microsoft Edge and a Windows desktop"]
+fn native_pdf_export() -> Result<()> {
+    if let Some(folder) = std::env::var_os("STUDY_FOCUS_TEST_EXPORT") {
+        let folder = PathBuf::from(folder);
+        export_sample(&folder, false)?;
+        export_sample(&folder, true)
+    } else {
+        let temp = tempfile::tempdir()?;
+        export_sample(temp.path(), true)
+    }
+}

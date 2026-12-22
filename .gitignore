@@ -1,0 +1,13 @@
+/target/
+/dist/
+/private/
+/.env*
+*.tmp
+*.log
+*.zip
+*.exe
+*.pdf
+*.docx
+study-data-*.json*
+materials-v1.json*
+pairing-token.txt
