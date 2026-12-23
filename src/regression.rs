@@ -255,6 +255,18 @@ fn screenshot_titles_survive_migration_and_export_in_order() -> Result<()> {
     assert_eq!(library.titles.len(), 2);
     assert_eq!(library.current_title, "增长率");
     library.titles.insert("增长率".into(), "章节总结".into());
+    assert_eq!(library.album_indices("增长率", false), [2, 0]);
+    library.move_shot(0, false);
+    assert_eq!(library.album_indices("增长率", false), [0, 2]);
+    library.move_shot(0, true);
+    assert_eq!(library.album_indices("增长率", false), [2, 0]);
+    library.move_shot(2, true);
+    assert_eq!(library.album_indices("其他标题", false), [1]);
+    library.notes[0].is_deleted = true;
+    assert_eq!(library.album_indices("增长率", false), [2]);
+    library.save(folder)?;
+    let mut library = materials::Library::load(folder)?;
+    library.notes[0].is_deleted = false;
     library.save(folder)?;
     let library = materials::Library::load(folder)?;
     for (scope, total) in [(Some("增长率"), 2), (None, 3)] {
@@ -262,8 +274,8 @@ fn screenshot_titles_survive_migration_and_export_in_order() -> Result<()> {
         let output = folder.join("grouped.docx");
         library.export_titles(scope, folder, &output, false)?;
         let doc = docx_rs::read_docx(&fs::read(&output)?)?.json();
-        assert!(doc.find("章节总结").unwrap() < doc.find("第一张备注").unwrap());
-        assert!(doc.find("第一张备注").unwrap() < doc.find("第二张备注").unwrap());
+        assert!(doc.find("章节总结").unwrap() < doc.find("第二张备注").unwrap());
+        assert!(doc.find("第二张备注").unwrap() < doc.find("第一张备注").unwrap());
         assert_eq!(doc.contains("其他备注"), scope.is_none());
         assert!(!doc.contains("已删除备注") && !doc.contains("独立笔记"));
         if let Some(dir) = std::env::var_os("STUDY_FOCUS_TEST_EXPORT") {

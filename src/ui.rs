@@ -2076,6 +2076,9 @@ impl App {
         }
         let mut next = self.io.library.clone();
         if let Some(old) = next.notes.iter_mut().find(|old| old.id == note.id) {
+            if old.title != note.title {
+                note.album_position = None;
+            }
             *old = note.clone();
         } else {
             ensure!(next.notes.len() < 20_000, "资料数量已达上限");

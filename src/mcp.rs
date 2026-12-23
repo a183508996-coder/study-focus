@@ -88,7 +88,7 @@ impl Server {
                             || library.titles[&n.title].to_lowercase().contains(&query)
                     })
                     .collect();
-                matches.sort_by_key(|n| (&n.title, n.created_at));
+                matches.sort_by_key(|n| (&n.title, n.order_key()));
                 let mut items = vec![];
                 let mut summaries = std::collections::BTreeMap::new();
                 if let Some(title) = scope

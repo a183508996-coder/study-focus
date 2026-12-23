@@ -30,9 +30,15 @@ pub struct Note {
     pub created_at: DateTime<Local>,
     pub updated_at: DateTime<Local>,
     pub is_deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_position: Option<usize>,
 }
 
 impl Note {
+    pub fn order_key(&self) -> (usize, DateTime<Local>) {
+        (self.album_position.unwrap_or(usize::MAX), self.created_at)
+    }
+
     pub fn new(profile: &Profile, session: Option<&Session>) -> Self {
         let profile = session.map(|current| &current.profile).unwrap_or(profile);
         let now = Local::now();
@@ -50,6 +56,7 @@ impl Note {
             created_at: now,
             updated_at: now,
             is_deleted: false,
+            album_position: None,
         }
     }
 
@@ -145,6 +152,46 @@ pub struct Library {
 }
 
 impl Library {
+    // Unsorted legacy shots and new captures follow any manually positioned shots.
+    pub fn album_indices(&self, title: &str, include_deleted: bool) -> Vec<usize> {
+        let mut indices: Vec<_> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.title == title && n.image_file.is_some() && (include_deleted || !n.is_deleted)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        indices.sort_by_key(|&i| self.notes[i].order_key());
+        indices
+    }
+
+    pub fn move_shot(&mut self, index: usize, forward: bool) {
+        let Some(note) = self.notes.get(index) else {
+            return;
+        };
+        if note.is_deleted || note.image_file.is_none() {
+            return;
+        }
+        let mut order = self.album_indices(&note.title, true);
+        let Some(from) = order.iter().position(|&i| i == index) else {
+            return;
+        };
+        let visible = |i: &usize| !self.notes[order[*i]].is_deleted;
+        let target = if forward {
+            (from + 1..order.len()).find(visible)
+        } else {
+            (0..from).rev().find(visible)
+        };
+        if let Some(to) = target {
+            order.swap(from, to);
+            for (position, i) in order.into_iter().enumerate() {
+                self.notes[i].album_position = Some(position);
+            }
+        }
+    }
+
     pub fn shots<'a>(&'a self, scope: Option<&'a str>) -> impl Iterator<Item = &'a Note> {
         self.notes.iter().filter(move |n| {
             !n.is_deleted && n.image_file.is_some() && scope.is_none_or(|title| n.title == title)
@@ -153,7 +200,7 @@ impl Library {
 
     fn grouped_entries(&self, scope: Option<&str>, dir: &Path) -> Result<Vec<Entry>> {
         let mut notes: Vec<_> = self.shots(scope).collect();
-        notes.sort_by_key(|n| (&n.title, n.created_at));
+        notes.sort_by_key(|n| (&n.title, n.order_key()));
         ensure!(notes.len() <= 1000, "单次最多导出 1000 张截图，请分批导出");
         let mut total = 0;
         let mut entries = Vec::new();

@@ -179,22 +179,13 @@ impl App {
                     self.flush_remarks();
                 }
                 ui.separator();
-                let mut ordered: Vec<_> = self
-                    .io
-                    .library
-                    .notes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, n)| !n.is_deleted && n.image_file.is_some() && n.title == title)
-                    .map(|(index, n)| (n.created_at, index))
-                    .collect();
-                ordered.sort();
+                let ordered = self.io.library.album_indices(&title, false);
                 let columns = if ui.available_width() > 540. { 2 } else { 1 };
                 let rows = (ordered.len() + 1).div_ceil(columns);
                 ScrollArea::vertical()
                     .id_salt(("album", title))
                     .max_height((ui.available_height() - 10.).max(330.))
-                    .show_rows(ui, 285., rows, |ui, range| {
+                    .show_rows(ui, 305., rows, |ui, range| {
                         for row in range {
                             ui.columns(columns, |cells| {
                                 for (column, cell) in cells.iter_mut().enumerate() {
@@ -209,9 +200,14 @@ impl App {
                                         {
                                             self.capture(cell.ctx());
                                         }
-                                    } else if let Some((_, index)) = ordered.get(i) {
-                                        let n = self.io.library.notes[*index].clone();
-                                        self.shot_card(cell, &n, i + 1);
+                                    } else if let Some(&index) = ordered.get(i) {
+                                        cell.push_id(
+                                            self.io.library.notes[index].id.clone(),
+                                            |cell| {
+                                                cell.set_min_height(305.);
+                                                self.shot_card(cell, index, i + 1, ordered.len());
+                                            },
+                                        );
                                     }
                                 }
                             });
@@ -221,7 +217,8 @@ impl App {
         });
     }
 
-    fn shot_card(&mut self, ui: &mut Ui, n: &Note, number: usize) {
+    fn shot_card(&mut self, ui: &mut Ui, index: usize, number: usize, total: usize) {
+        let n = &self.io.library.notes[index].clone();
         let file = n.image_file.as_ref().unwrap();
         if self.albums.thumbnails.len() > 48 {
             self.albums.thumbnails.clear();
@@ -278,11 +275,25 @@ impl App {
                         }
                     },
                 );
+                ui.weak(format!(
+                    "截图 {number}  ·  {}",
+                    n.created_at.format("%m-%d %H:%M")
+                ));
                 ui.horizontal(|ui| {
-                    ui.weak(format!(
-                        "截图 {number}  ·  {}",
-                        n.created_at.format("%m-%d %H:%M")
-                    ));
+                    ui.spacing_mut().item_spacing.x = 5.;
+                    ui.spacing_mut().button_padding.x = 7.;
+                    let previous = ui
+                        .add_enabled(number > 1, Button::new("前移").small())
+                        .clicked();
+                    let next = ui
+                        .add_enabled(number < total, Button::new("后移").small())
+                        .clicked();
+                    if (previous || next)
+                        && self.flush_remarks()
+                        && self.update_library(|lib| lib.move_shot(index, next))
+                    {
+                        self.toast = "截图顺序已保存。".into();
+                    }
                     if ui.small_button("编辑").clicked()
                         && self.flush_remarks()
                         && let Some(saved) = self
@@ -294,6 +305,20 @@ impl App {
                             .cloned()
                     {
                         self.set_draft(ui.ctx(), saved, None);
+                    }
+                    if ui
+                        .small_button("删除")
+                        .on_hover_text("将截图和备注移到回收站")
+                        .clicked()
+                        && self.flush_remarks()
+                        && self.update_library(|lib| {
+                            let shot = &mut lib.notes[index];
+                            shot.is_deleted = true;
+                            shot.updated_at = Local::now();
+                        })
+                    {
+                        self.chosen.remove(&n.id);
+                        self.toast = "已移到回收站，可在「全部资料与回收站」中恢复。".into();
                     }
                 });
                 let mut text = self
