@@ -396,7 +396,7 @@ impl App {
             }
             transition = completed || phase != session.phase || lesson != session.lesson;
             if transition && sound {
-                platform::chime();
+                session.profile.tone.play(session.profile.volume);
             }
         }
         if completed {
@@ -1060,6 +1060,35 @@ impl App {
                 self.dirty |= ui
                     .checkbox(&mut self.profile.sound, "阶段切换提示音")
                     .changed();
+                ui.add_enabled_ui(self.profile.sound, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        egui::ComboBox::from_id_salt("reminder-tone")
+                            .selected_text(self.profile.tone.label())
+                            .show_ui(ui, |ui| {
+                                for tone in crate::sound::Tone::ALL {
+                                    self.dirty |= ui
+                                        .selectable_value(
+                                            &mut self.profile.tone,
+                                            tone,
+                                            tone.label(),
+                                        )
+                                        .changed();
+                                }
+                            });
+                        if ui
+                            .add_enabled(self.profile.volume > 0, Button::new("试听"))
+                            .clicked()
+                        {
+                            self.profile.tone.play(self.profile.volume);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("音量");
+                        self.dirty |= ui
+                            .add(egui::Slider::new(&mut self.profile.volume, 0..=100).suffix("%"))
+                            .changed();
+                    });
+                });
                 ui.separator();
                 ui.label("软件白名单 · 每行一个 exe 路径");
                 self.dirty |= ui

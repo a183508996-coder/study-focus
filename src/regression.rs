@@ -256,11 +256,11 @@ fn screenshot_titles_survive_migration_and_export_in_order() -> Result<()> {
     assert_eq!(library.current_title, "增长率");
     library.titles.insert("增长率".into(), "章节总结".into());
     assert_eq!(library.album_indices("增长率", false), [2, 0]);
-    library.move_shot(0, false);
+    library.move_shot(0, 2);
     assert_eq!(library.album_indices("增长率", false), [0, 2]);
-    library.move_shot(0, true);
+    library.move_shot(0, 2);
     assert_eq!(library.album_indices("增长率", false), [2, 0]);
-    library.move_shot(2, true);
+    library.move_shot(2, 0);
     assert_eq!(library.album_indices("其他标题", false), [1]);
     library.notes[0].is_deleted = true;
     assert_eq!(library.album_indices("增长率", false), [2]);
@@ -286,5 +286,25 @@ fn screenshot_titles_survive_migration_and_export_in_order() -> Result<()> {
             library.export_titles(scope, folder, &dir.join(format!("{name}.pdf")), true)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn reminder_preferences_round_trip_and_upgrade() -> Result<()> {
+    use crate::sound::Tone;
+    let mut old = serde_json::to_value(plan())?;
+    let fields = old.as_object_mut().unwrap();
+    fields.remove("Tone");
+    fields.remove("Volume");
+    fields.insert("Sound".into(), json!(false));
+    let mut profile: Profile = serde_json::from_value(old)?;
+    assert!(!profile.sound);
+    assert_eq!((profile.tone, profile.volume), (Tone::Bell, 65));
+    profile.sound = true;
+    profile.tone = Tone::Water;
+    profile.volume = 24;
+    let restored: Profile = serde_json::from_slice(&serde_json::to_vec(&profile)?)?;
+    assert!(restored.sound);
+    assert_eq!((restored.tone, restored.volume), (Tone::Water, 24));
     Ok(())
 }

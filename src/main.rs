@@ -6,6 +6,7 @@ mod mcp;
 mod platform;
 #[cfg(test)]
 mod regression;
+mod sound;
 mod study;
 mod ui;
 

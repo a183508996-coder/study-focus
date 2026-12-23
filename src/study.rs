@@ -21,8 +21,16 @@ pub struct Profile {
     pub break_minutes: u32,
     pub free_break: bool,
     pub sound: bool,
+    #[serde(default)]
+    pub tone: crate::sound::Tone,
+    #[serde(default = "default_volume")]
+    pub volume: u8,
     pub apps: Vec<String>,
     pub sites: Vec<String>,
+}
+
+fn default_volume() -> u8 {
+    65
 }
 
 impl Default for Profile {
@@ -36,6 +44,8 @@ impl Default for Profile {
             break_minutes: 10,
             free_break: true,
             sound: true,
+            tone: Default::default(),
+            volume: default_volume(),
             apps: vec![],
             sites: vec![],
         }

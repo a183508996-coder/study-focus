@@ -1,8 +1,16 @@
 use super::*;
 use std::collections::{BTreeMap, HashMap};
 
+struct DragShot {
+    index: usize,
+    number: usize,
+    image: egui::TextureHandle,
+}
+
 #[derive(Default)]
 pub(super) struct Albums {
+    #[cfg(test)]
+    targets: HashMap<usize, egui::Pos2>,
     pub(super) browse_all: bool,
     create: Option<String>,
     exporting: bool,
@@ -158,6 +166,7 @@ impl App {
                 if title.is_empty() {
                     return;
                 }
+                ui.weak("单击查看大图，拖到另一张截图上调整顺序");
                 ui.label("标题备注");
                 let mut intro = self
                     .albums
@@ -186,6 +195,35 @@ impl App {
                     .id_salt(("album", title))
                     .max_height((ui.available_height() - 10.).max(330.))
                     .show_rows(ui, 305., rows, |ui, range| {
+                        if let Some(drag) = egui::DragAndDrop::payload::<DragShot>(ui.ctx())
+                            && let Some(pos) = ui.ctx().pointer_hover_pos()
+                            && ui.clip_rect().contains(pos)
+                        {
+                            let bounds = ui.clip_rect();
+                            let speed = (28. - (pos.y - bounds.top())).max(0.)
+                                - (28. - (bounds.bottom() - pos.y)).max(0.);
+                            if speed != 0. {
+                                ui.scroll_with_delta_animation(
+                                    egui::vec2(0., speed * 0.5),
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                                ui.ctx().request_repaint();
+                            }
+                            let size = drag.image.size_vec2();
+                            let rect =
+                                egui::Rect::from_center_size(pos, size * (112. / size.max_elem()));
+                            ui.ctx()
+                                .layer_painter(egui::LayerId::new(
+                                    egui::Order::Tooltip,
+                                    ui.id().with("moving"),
+                                ))
+                                .image(
+                                    drag.image.id(),
+                                    rect,
+                                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                                    Color32::from_white_alpha(165),
+                                );
+                        }
                         for row in range {
                             ui.columns(columns, |cells| {
                                 for (column, cell) in cells.iter_mut().enumerate() {
@@ -205,7 +243,7 @@ impl App {
                                             self.io.library.notes[index].id.clone(),
                                             |cell| {
                                                 cell.set_min_height(305.);
-                                                self.shot_card(cell, index, i + 1, ordered.len());
+                                                self.shot_card(cell, index, i + 1);
                                             },
                                         );
                                     }
@@ -217,7 +255,7 @@ impl App {
         });
     }
 
-    fn shot_card(&mut self, ui: &mut Ui, index: usize, number: usize, total: usize) {
+    fn shot_card(&mut self, ui: &mut Ui, index: usize, number: usize) {
         let n = &self.io.library.notes[index].clone();
         let file = n.image_file.as_ref().unwrap();
         if self.albums.thumbnails.len() > 48 {
@@ -242,7 +280,7 @@ impl App {
                 Some(texture(ui.ctx(), file, &thumb))
             })
             .clone();
-        egui::Frame::group(ui.style())
+        let card = egui::Frame::group(ui.style())
             .fill(ui.visuals().window_fill)
             .inner_margin(10)
             .show(ui, |ui| {
@@ -254,14 +292,19 @@ impl App {
                         if let Some(handle) = preview {
                             let size = handle.size_vec2();
                             let scale = (ui.available_width() / size.x).min(145. / size.y);
-                            if ui
-                                .add(
-                                    egui::Image::new(&handle)
-                                        .fit_to_exact_size(size * scale)
-                                        .sense(egui::Sense::click()),
-                                )
-                                .clicked()
-                            {
+                            let response = ui.add(
+                                egui::Image::new(&handle)
+                                    .fit_to_exact_size(size * scale)
+                                    .sense(egui::Sense::click_and_drag()),
+                            );
+                            #[cfg(test)]
+                            self.albums.targets.insert(index, response.rect.center());
+                            response.dnd_set_drag_payload(DragShot {
+                                index,
+                                number,
+                                image: handle,
+                            });
+                            if response.clicked() {
                                 let result = n.image(&dir).and_then(|data| {
                                     materials::decode_image(&data.context("截图缺失")?)
                                 });
@@ -282,18 +325,6 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.;
                     ui.spacing_mut().button_padding.x = 7.;
-                    let previous = ui
-                        .add_enabled(number > 1, Button::new("前移").small())
-                        .clicked();
-                    let next = ui
-                        .add_enabled(number < total, Button::new("后移").small())
-                        .clicked();
-                    if (previous || next)
-                        && self.flush_remarks()
-                        && self.update_library(|lib| lib.move_shot(index, next))
-                    {
-                        self.toast = "截图顺序已保存。".into();
-                    }
                     if ui.small_button("编辑").clicked()
                         && self.flush_remarks()
                         && let Some(saved) = self
@@ -356,7 +387,29 @@ impl App {
                 if field.lost_focus() {
                     self.flush_remarks();
                 }
-            });
+            })
+            .response;
+        if let Some(drag) = card.dnd_hover_payload::<DragShot>()
+            && drag.index != index
+        {
+            let color = ui.visuals().selection.stroke.color;
+            ui.painter()
+                .rect_stroke(card.rect, 5., (2., color), egui::StrokeKind::Inside);
+            let x = if drag.number < number {
+                card.rect.right() - 3.
+            } else {
+                card.rect.left() + 3.
+            };
+            ui.painter()
+                .vline(x, card.rect.y_range().shrink(6.), (4., color));
+            if card.dnd_release_payload::<DragShot>().is_some()
+                && self.flush_remarks()
+                && self.update_library(|lib| lib.move_shot(drag.index, index))
+            {
+                self.toast = format!("已将截图 {} 移到第 {number} 张。", drag.number);
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     pub(super) fn album_dialogs(&mut self, ctx: &egui::Context) {
@@ -591,6 +644,47 @@ mod tests {
             assert!(app.albums.thumbnails.values().all(Option::is_some));
             assert!(app.albums.thumbnails.len() >= 2);
         }
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1050., 1050.),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ScrollArea::vertical().show(ui, |ui| app.library(ui));
+                });
+            });
+            app.albums.targets.clone()
+        };
+        frame(vec![]);
+        let targets = frame(vec![]);
+        let original = library.album_indices("学习重点", false);
+        let start = targets[&original[0]];
+        let end = targets[&original[2]];
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        use egui::Event::PointerMoved;
+        frame(vec![PointerMoved(start)]);
+        frame(vec![button(start, true)]);
+        frame(vec![PointerMoved(start + egui::vec2(20., 0.))]);
+        assert!(egui::DragAndDrop::payload::<DragShot>(&ctx).is_some());
+        frame(vec![PointerMoved(end)]);
+        frame(vec![button(end, false)]);
+        let saved = Library::load(&dir)?;
+        assert_eq!(
+            saved.album_indices("学习重点", false),
+            [original[1], original[2], original[0]]
+        );
+        assert_eq!(saved.notes[1].body, "第二张批注");
+        assert!(app.albums.enlarged.is_none());
         Ok(())
     }
 }

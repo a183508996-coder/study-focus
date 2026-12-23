@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Study Focus · 网页专注助手",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "配合Study Focus桌面程序，将非白名单网页拦回专注提示页。",
   "minimum_chrome_version": "120",
   "permissions": ["storage", "tabs", "webNavigation", "alarms"],

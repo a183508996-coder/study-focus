@@ -167,28 +167,35 @@ impl Library {
         indices
     }
 
-    pub fn move_shot(&mut self, index: usize, forward: bool) {
+    pub fn move_shot(&mut self, index: usize, target: usize) {
         let Some(note) = self.notes.get(index) else {
             return;
         };
-        if note.is_deleted || note.image_file.is_none() {
+        let mut order = self.album_indices(&note.title, true);
+        // Leave slots for trashed screenshots so restoring one preserves its place.
+        let mut visible: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|&i| !self.notes[i].is_deleted)
+            .collect();
+        let position = |id| visible.iter().position(|&i| i == id);
+        let (Some(from), Some(to)) = (position(index), position(target)) else {
+            return;
+        };
+        if from == to {
             return;
         }
-        let mut order = self.album_indices(&note.title, true);
-        let Some(from) = order.iter().position(|&i| i == index) else {
-            return;
-        };
-        let visible = |i: &usize| !self.notes[order[*i]].is_deleted;
-        let target = if forward {
-            (from + 1..order.len()).find(visible)
-        } else {
-            (0..from).rev().find(visible)
-        };
-        if let Some(to) = target {
-            order.swap(from, to);
-            for (position, i) in order.into_iter().enumerate() {
-                self.notes[i].album_position = Some(position);
-            }
+        visible.remove(from);
+        visible.insert(to, index);
+        for (slot, i) in order
+            .iter_mut()
+            .filter(|i| !self.notes[**i].is_deleted)
+            .zip(visible)
+        {
+            *slot = i;
+        }
+        for (position, i) in order.into_iter().enumerate() {
+            self.notes[i].album_position = Some(position);
         }
     }
 

@@ -10,7 +10,7 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE},
     Graphics::Gdi::*,
     System::{
-        Diagnostics::{Debug::MessageBeep, ToolHelp::*},
+        Diagnostics::ToolHelp::*,
         Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
     UI::WindowsAndMessaging::*,
@@ -98,12 +98,6 @@ pub fn guard_foreground(allowed: &[String]) -> Option<String> {
             return None;
         }
         (ShowWindowAsync(window, SW_MINIMIZE) != 0).then_some(name)
-    }
-}
-
-pub fn chime() {
-    unsafe {
-        MessageBeep(0);
     }
 }
 
