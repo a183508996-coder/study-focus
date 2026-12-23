@@ -2,6 +2,7 @@
 
 mod bridge;
 mod materials;
+mod mcp;
 mod platform;
 #[cfg(test)]
 mod regression;
@@ -13,6 +14,13 @@ use eframe::egui;
 use std::{fs, path::PathBuf};
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--mcp") {
+        if let Err(error) = mcp::run() {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(error) = run() {
         rfd::MessageDialog::new()
             .set_title("Study Focus")

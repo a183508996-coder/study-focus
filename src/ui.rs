@@ -1,3 +1,4 @@
+mod albums;
 use crate::{
     bridge::Bridge,
     materials::{self, Library, Note},
@@ -113,6 +114,7 @@ impl Period {
 }
 
 struct Draft {
+    new_title: bool,
     note: Note,
     tags: String,
     image: Option<RgbaImage>,
@@ -212,6 +214,7 @@ impl Drop for Guard {
 }
 
 pub struct App {
+    albums: albums::Albums,
     io: AppData,
     _lock: fs::File,
     guard: Guard,
@@ -291,6 +294,7 @@ impl App {
         };
         let guard = Guard::new(io.demo, ctx.clone());
         let app = Self {
+            albums: Default::default(),
             io,
             _lock: lock,
             guard,
@@ -628,11 +632,15 @@ impl App {
     }
 
     fn can_capture(&self) -> bool {
-        !self.busy && self.prompt.is_none() && self.draft.is_none() && self.capture.is_none()
+        !self.albums.modal()
+            && !self.busy
+            && self.prompt.is_none()
+            && self.draft.is_none()
+            && self.capture.is_none()
     }
 
     fn write_note(&mut self, ctx: &egui::Context) {
-        if self.can_capture() {
+        if self.can_capture() && self.flush_remarks() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.set_draft(ctx, self.note_context(), None);
@@ -641,6 +649,9 @@ impl App {
 
     fn capture(&mut self, ctx: &egui::Context) {
         if !self.can_capture() {
+            return;
+        }
+        if !self.flush_remarks() {
             return;
         }
         self.capturing = true;
@@ -653,13 +664,17 @@ impl App {
         });
     }
 
-    fn set_draft(&mut self, ctx: &egui::Context, note: Note, image: Option<RgbaImage>) {
+    fn set_draft(&mut self, ctx: &egui::Context, mut note: Note, image: Option<RgbaImage>) {
         self.tab = Tab::Materials;
         let preview = image
             .as_ref()
             .map(|image| texture(ctx, "note-editor", image));
+        if image.is_some() {
+            note.title = self.io.library.current_title.clone();
+        }
         let tags = note.tags.join(", ");
         self.draft = Some(Draft {
+            new_title: note.title.is_empty(),
             note,
             tags,
             image,
@@ -812,7 +827,9 @@ impl eframe::App for App {
             if self.busy || self.draft.is_some() || self.capture.is_some() {
                 self.toast = "请先完成当前操作。".into();
             } else {
-                self.request_action(Action::Exit, ctx);
+                if self.flush_remarks() {
+                    self.request_action(Action::Exit, ctx);
+                }
             }
         }
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
@@ -882,8 +899,12 @@ impl eframe::App for App {
                         Tab::Settings => self.settings(ui),
                     });
             });
+        if self.tab != Tab::Materials {
+            self.flush_remarks();
+        }
         self.show_prompt(ctx);
         self.note_editor(ctx);
+        self.album_dialogs(ctx);
     }
 }
 
@@ -1180,6 +1201,32 @@ impl App {
         });
         if self.show_token {
             ui.monospace(&self.io.token);
+        }
+        ui.separator();
+        ui.heading("MCP 学习助手");
+        ui.label("将配置粘贴到支持 MCP 的客户端。客户端可以查询备注、按编号读取截图、生成复习提示词和导出文档。");
+        ui.horizontal_wrapped(|ui| {
+            let title = &self.io.library.current_title;
+            for (label, scoped) in [("复制当前标题配置", true), ("复制全部截图配置", false)]
+            {
+                if ui
+                    .add_enabled(!scoped || !title.is_empty(), Button::new(label))
+                    .clicked()
+                    && let Ok(exe) = std::env::current_exe()
+                {
+                    let args = if scoped {
+                        vec!["--mcp", "--title", title.as_str()]
+                    } else {
+                        vec!["--mcp"]
+                    };
+                    let config = json!({"mcpServers":{"study-focus":{"command":exe,"args":args}}});
+                    ctx.copy_text(config.to_string());
+                    self.toast = "已复制 MCP 配置。".into();
+                }
+            }
+        });
+        if !self.io.library.current_title.is_empty() {
+            ui.weak(format!("当前标题 · {}", self.io.library.current_title));
         }
         ui.separator();
         ui.heading("预设备份");
@@ -1637,7 +1684,19 @@ impl App {
         notes.into_iter().map(|note| note.id.clone()).collect()
     }
 
-    fn library(&mut self, ui: &mut Ui) {
+    fn import_picture(&mut self, ctx: &egui::Context) {
+        let note = self.note_context();
+        self.worker(ctx, move || {
+            let Some(path) = rfd::FileDialog::new()
+                .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp"])
+                .pick_file()
+            else {
+                return Ok(FileResult::Cancelled);
+            };
+            Ok(FileResult::OpenImage(note, materials::import_image(&path)?))
+        });
+    }
+    fn all_materials(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
             if ui.button("写笔记").clicked() {
@@ -1650,16 +1709,7 @@ impl App {
                 .add_enabled(self.can_capture(), Button::new("导入图片"))
                 .clicked()
             {
-                let note = self.note_context();
-                self.worker(&ctx, move || {
-                    let Some(path) = rfd::FileDialog::new()
-                        .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp"])
-                        .pick_file()
-                    else {
-                        return Ok(FileResult::Cancelled);
-                    };
-                    Ok(FileResult::OpenImage(note, materials::import_image(&path)?))
-                });
+                self.import_picture(&ctx);
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -1867,6 +1917,12 @@ impl App {
                 let mut next = self.io.library.clone();
                 if let Some(saved) = next.notes.iter_mut().find(|saved| saved.id == note.id) {
                     saved.is_deleted = !saved.is_deleted;
+                    if !saved.is_deleted && saved.image_file.is_some() {
+                        next.titles.entry(saved.title.clone()).or_default();
+                        if next.current_title.is_empty() {
+                            next.current_title = saved.title.clone();
+                        }
+                    }
                     saved.updated_at = Local::now();
                 }
                 let result = next.save(&self.io.folder.join("materials"));
@@ -1921,6 +1977,10 @@ impl App {
         let Some(mut draft) = self.draft.take() else {
             return;
         };
+        if draft.image.is_some() {
+            self.picture_editor(ctx, draft);
+            return;
+        }
         let mut save = false;
         let mut cancel = false;
         egui::Modal::new(egui::Id::new("note-editor")).show(ctx, |ui| {
@@ -2021,12 +2081,17 @@ impl App {
             ensure!(next.notes.len() < 20_000, "资料数量已达上限");
             next.notes.push(note.clone());
         }
+        if note.image_file.is_some() {
+            next.titles.entry(note.title.clone()).or_default();
+            next.current_title = note.title.clone();
+        }
         if let Err(error) = next.save(&dir) {
             if let Some(image) = new_image {
                 let _ = fs::remove_file(dir.join("images").join(image));
             }
             return Err(error);
         }
+        self.albums.browse_all = note.image_file.is_none();
         self.current_note = Some(note.id);
         self.image_preview = None;
         self.io.library = next;

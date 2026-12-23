@@ -138,18 +138,108 @@ fn valid_image_name(name: &str) -> bool {
 pub struct Library {
     pub version: u32,
     pub notes: Vec<Note>,
+    #[serde(default)]
+    pub titles: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub current_title: String,
 }
 
 impl Library {
+    pub fn shots<'a>(&'a self, scope: Option<&'a str>) -> impl Iterator<Item = &'a Note> {
+        self.notes.iter().filter(move |n| {
+            !n.is_deleted && n.image_file.is_some() && scope.is_none_or(|title| n.title == title)
+        })
+    }
+
+    fn grouped_entries(&self, scope: Option<&str>, dir: &Path) -> Result<Vec<Entry>> {
+        let mut notes: Vec<_> = self.shots(scope).collect();
+        notes.sort_by_key(|n| (&n.title, n.created_at));
+        ensure!(notes.len() <= 1000, "单次最多导出 1000 张截图，请分批导出");
+        let mut total = 0;
+        let mut entries = Vec::new();
+        let mut cursor = notes.into_iter().peekable();
+        for (title, intro) in &self.titles {
+            if scope.is_some_and(|s| s != title) {
+                continue;
+            }
+            let mut number = 0;
+            while let Some(note) = cursor.next_if(|note| note.title == *title) {
+                note.validate()?;
+                let image = note.image(dir)?;
+                total += image.as_ref().map_or(0, Vec::len);
+                ensure!(total <= 160_000_000, "截图合计超过 160 MB，请分批导出");
+                number += 1;
+                let mut note = note.clone();
+                note.title = format!("截图 {number}");
+                entries.push(Entry {
+                    note,
+                    group: title.clone(),
+                    image,
+                    intro: if number == 1 {
+                        intro.clone()
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+            if number == 0 && !intro.trim().is_empty() {
+                entries.push(Entry {
+                    note: Note::new(&Profile::default(), None),
+                    group: title.clone(),
+                    image: None,
+                    intro: intro.clone(),
+                });
+            }
+        }
+        ensure!(
+            cursor.next().is_none(),
+            "截图标题索引缺失，请重新打开资料库"
+        );
+        ensure!(!entries.is_empty(), "该范围内没有截图或备注");
+        Ok(entries)
+    }
+
+    pub fn export_titles(
+        &self,
+        scope: Option<&str>,
+        dir: &Path,
+        out: &Path,
+        as_pdf: bool,
+    ) -> Result<()> {
+        let entries = self.grouped_entries(scope, dir)?;
+        if as_pdf {
+            pdf(&entries, out)
+        } else {
+            word(&entries, out)
+        }
+    }
     pub fn load(dir: &Path) -> Result<Self> {
-        let library = read_optional::<Self>(&dir.join("materials-v1.json"))?.unwrap_or(Self {
+        let mut library = read_optional::<Self>(&dir.join("materials-v1.json"))?.unwrap_or(Self {
             version: 1,
             notes: vec![],
+            titles: Default::default(),
+            current_title: String::new(),
         });
         ensure!(
             library.version == 1 && library.notes.len() <= 20_000,
             "不支持的资料库版本或数量"
         );
+
+        for note in &library.notes {
+            if note.image_file.is_some() && !note.is_deleted {
+                library.titles.entry(note.title.clone()).or_default();
+            }
+        }
+        if !library.titles.contains_key(&library.current_title) {
+            library.current_title = library
+                .notes
+                .iter()
+                .filter(|n| n.image_file.is_some() && !n.is_deleted)
+                .max_by_key(|n| n.created_at)
+                .map(|n| n.title.clone())
+                .or_else(|| library.titles.keys().next().cloned())
+                .unwrap_or_default();
+        }
         Ok(library)
     }
 
@@ -192,6 +282,7 @@ struct Entry {
     note: Note,
     group: String,
     image: Option<Vec<u8>>,
+    intro: String,
 }
 
 fn collect(notes: Vec<Note>, profiles: &[Profile], dir: &Path) -> Result<Vec<Entry>> {
@@ -211,7 +302,12 @@ fn collect(notes: Vec<Note>, profiles: &[Profile], dir: &Path) -> Result<Vec<Ent
         let image = note.image(dir)?;
         total += image.as_ref().map_or(0, Vec::len);
         ensure!(total <= 160_000_000, "截图合计超过 160 MB，请分批导出");
-        entries.push(Entry { note, group, image });
+        entries.push(Entry {
+            note,
+            group,
+            image,
+            intro: String::new(),
+        });
     }
     ensure!(!entries.is_empty(), "没有可导出的资料");
     entries.sort_by(|a, b| {
@@ -264,7 +360,13 @@ fn word(entries: &[Entry], out: &Path) -> Result<()> {
         let note = &entry.note;
         if previous != entry.group {
             doc = doc.add_paragraph(word_line(&entry.group, 32, true));
+            for line in entry.intro.lines() {
+                doc = doc.add_paragraph(word_line(line, 22, false));
+            }
             previous = &entry.group;
+        }
+        if note.title.is_empty() {
+            continue;
         }
         doc = doc.add_paragraph(word_line(&note.title, 27, true));
         doc = doc.add_paragraph(word_line(&metadata(note), 20, false));
@@ -327,10 +429,17 @@ fn pdf_html(entries: &[Entry]) -> Result<String> {
     previous = "";
     for entry in entries {
         if previous != entry.group {
-            html.push_str(&format!("<h2>{}</h2>", escape(&entry.group)));
+            html.push_str(&format!(
+                "<h2>{}</h2><p>{}</p>",
+                escape(&entry.group),
+                escape(&entry.intro)
+            ));
             previous = &entry.group;
         }
         let note = &entry.note;
+        if note.title.is_empty() {
+            continue;
+        }
         html.push_str(&format!(
             "<h3>{}</h3><small>{}</small>",
             escape(&note.title),

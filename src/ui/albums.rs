@@ -1,0 +1,571 @@
+use super::*;
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Default)]
+pub(super) struct Albums {
+    pub(super) browse_all: bool,
+    create: Option<String>,
+    exporting: bool,
+    all_titles: bool,
+    thumbnails: HashMap<String, Option<egui::TextureHandle>>,
+    intro: Option<(String, String)>,
+    remark: Option<(String, String)>,
+    enlarged: Option<(String, egui::TextureHandle)>,
+}
+
+impl Albums {
+    pub(super) fn modal(&self) -> bool {
+        self.create.is_some() || self.exporting || self.enlarged.is_some()
+    }
+}
+
+impl App {
+    fn update_library(&mut self, modify: impl FnOnce(&mut Library)) -> bool {
+        let mut next = self.io.library.clone();
+        modify(&mut next);
+        match next.save(&self.io.folder.join("materials")) {
+            Ok(()) => {
+                self.io.library = next;
+                true
+            }
+            Err(error) => {
+                self.toast = format!("保存失败：{error:#}");
+                false
+            }
+        }
+    }
+
+    fn select_album(&mut self, title: String) {
+        if self.flush_remarks()
+            && self.update_library(|lib| {
+                lib.titles.entry(title.clone()).or_default();
+                lib.current_title = title;
+            })
+        {
+            self.albums.thumbnails.clear();
+        }
+    }
+
+    pub(super) fn flush_remarks(&mut self) -> bool {
+        if let Some((title, text)) = self.albums.intro.clone() {
+            if !self.update_library(|lib| {
+                lib.titles.insert(title, text);
+            }) {
+                return false;
+            }
+            self.albums.intro = None;
+        }
+        if let Some((id, text)) = self.albums.remark.clone() {
+            if !self.update_library(|lib| {
+                if let Some(n) = lib.notes.iter_mut().find(|n| n.id == id) {
+                    n.body = text;
+                    n.updated_at = Local::now();
+                }
+            }) {
+                return false;
+            }
+            self.albums.remark = None;
+        }
+        true
+    }
+
+    pub(super) fn library(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let mut all = self.albums.browse_all;
+            ui.selectable_value(&mut all, false, "按标题看截图");
+            ui.selectable_value(&mut all, true, "全部资料与回收站");
+            if all != self.albums.browse_all && self.flush_remarks() {
+                self.albums.browse_all = all;
+            }
+        });
+        ui.separator();
+        if self.albums.browse_all {
+            self.all_materials(ui);
+            return;
+        }
+        let mut counts = BTreeMap::<String, usize>::new();
+        for note in &self.io.library.notes {
+            if !note.is_deleted && note.image_file.is_some() {
+                *counts.entry(note.title.clone()).or_default() += 1;
+            }
+        }
+        let titles: Vec<_> = self.io.library.titles.keys().cloned().collect();
+        let current = self.io.library.current_title.clone();
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(192., 0.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("我的标题");
+                        if ui.button("＋ 新建").clicked() {
+                            self.albums.create = Some(String::new());
+                        }
+                    });
+                    ScrollArea::vertical()
+                        .id_salt("title-list")
+                        .max_height(480.)
+                        .show(ui, |ui| {
+                            for title in titles {
+                                let count = counts.get(&title).copied().unwrap_or_default();
+                                let label = format!("{title}  ·  {count} 张");
+                                if ui
+                                    .add_sized(
+                                        [185., 38.],
+                                        Button::selectable(title == current, label).wrap(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.select_album(title);
+                                }
+                            }
+                        });
+                },
+            );
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                let title = self.io.library.current_title.clone();
+                if title.is_empty() {
+                    ui.heading("收集学习截图");
+                    ui.label("第一张截图保存时可以直接新建标题。");
+                } else {
+                    ui.heading(&title);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!(
+                        "{} 张截图",
+                        counts.get(&title).copied().unwrap_or_default()
+                    ));
+                    if ui.button("区域截图").clicked() {
+                        self.capture(ui.ctx());
+                    }
+                    if ui
+                        .add_enabled(self.can_capture(), Button::new("导入图片"))
+                        .clicked()
+                    {
+                        self.import_picture(ui.ctx());
+                    }
+                    if ui
+                        .add_enabled(!title.is_empty() && !self.busy, Button::new("导出整组…"))
+                        .clicked()
+                        && self.flush_remarks()
+                    {
+                        self.albums.exporting = true;
+                        self.albums.all_titles = false;
+                    }
+                });
+                if title.is_empty() {
+                    return;
+                }
+                ui.label("标题备注");
+                let mut intro = self
+                    .albums
+                    .intro
+                    .as_ref()
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or_else(|| self.io.library.titles[&title].clone());
+                let response = ui.add(
+                    TextEdit::multiline(&mut intro)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(2)
+                        .char_limit(200000)
+                        .hint_text("给这组截图写个总结，离开输入框自动保存"),
+                );
+                if response.changed() {
+                    self.albums.intro = Some((title.clone(), intro));
+                }
+                if response.lost_focus() {
+                    self.flush_remarks();
+                }
+                ui.separator();
+                let mut ordered: Vec<_> = self
+                    .io
+                    .library
+                    .notes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| !n.is_deleted && n.image_file.is_some() && n.title == title)
+                    .map(|(index, n)| (n.created_at, index))
+                    .collect();
+                ordered.sort();
+                let columns = if ui.available_width() > 540. { 2 } else { 1 };
+                let rows = (ordered.len() + 1).div_ceil(columns);
+                ScrollArea::vertical()
+                    .id_salt(("album", title))
+                    .max_height((ui.available_height() - 10.).max(330.))
+                    .show_rows(ui, 285., rows, |ui, range| {
+                        for row in range {
+                            ui.columns(columns, |cells| {
+                                for (column, cell) in cells.iter_mut().enumerate() {
+                                    let i = row * columns + column;
+                                    if i == ordered.len() {
+                                        if cell
+                                            .add_sized(
+                                                [cell.available_width(), 150.],
+                                                Button::new("＋ 继续添加截图"),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.capture(cell.ctx());
+                                        }
+                                    } else if let Some((_, index)) = ordered.get(i) {
+                                        let n = self.io.library.notes[*index].clone();
+                                        self.shot_card(cell, &n, i + 1);
+                                    }
+                                }
+                            });
+                        }
+                    });
+            });
+        });
+    }
+
+    fn shot_card(&mut self, ui: &mut Ui, n: &Note, number: usize) {
+        let file = n.image_file.as_ref().unwrap();
+        if self.albums.thumbnails.len() > 48 {
+            self.albums.thumbnails.clear();
+        }
+        let dir = self.io.folder.join("materials");
+        let preview = self
+            .albums
+            .thumbnails
+            .entry(file.clone())
+            .or_insert_with(|| {
+                let bytes = n.image(&dir).ok()??;
+                let img = materials::decode_image(&bytes).ok()?;
+                let scale = (640.0 / img.width() as f32)
+                    .min(360.0 / img.height() as f32)
+                    .min(1.0);
+                let thumb = image::imageops::thumbnail(
+                    &img,
+                    (img.width() as f32 * scale).ceil() as u32,
+                    (img.height() as f32 * scale).ceil() as u32,
+                );
+                Some(texture(ui.ctx(), file, &thumb))
+            })
+            .clone();
+        egui::Frame::group(ui.style())
+            .fill(ui.visuals().window_fill)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 145.),
+                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                    |ui| {
+                        if let Some(handle) = preview {
+                            let size = handle.size_vec2();
+                            let scale = (ui.available_width() / size.x).min(145. / size.y);
+                            if ui
+                                .add(
+                                    egui::Image::new(&handle)
+                                        .fit_to_exact_size(size * scale)
+                                        .sense(egui::Sense::click()),
+                                )
+                                .clicked()
+                            {
+                                let result = n.image(&dir).and_then(|data| {
+                                    materials::decode_image(&data.context("截图缺失")?)
+                                });
+                                if let Some(image) = self.report(result) {
+                                    self.albums.enlarged =
+                                        Some((n.title.clone(), texture(ui.ctx(), "large", &image)));
+                                }
+                            }
+                        } else {
+                            ui.label("截图缺失或无法读取");
+                        }
+                    },
+                );
+                ui.horizontal(|ui| {
+                    ui.weak(format!(
+                        "截图 {number}  ·  {}",
+                        n.created_at.format("%m-%d %H:%M")
+                    ));
+                    if ui.small_button("编辑").clicked()
+                        && self.flush_remarks()
+                        && let Some(saved) = self
+                            .io
+                            .library
+                            .notes
+                            .iter()
+                            .find(|saved| saved.id == n.id)
+                            .cloned()
+                    {
+                        self.set_draft(ui.ctx(), saved, None);
+                    }
+                });
+                let mut text = self
+                    .albums
+                    .remark
+                    .as_ref()
+                    .filter(|(id, _)| id == &n.id)
+                    .map(|(_, text)| text.clone())
+                    .unwrap_or_else(|| n.body.clone());
+                let field = ScrollArea::vertical()
+                    .id_salt(("remark-scroll", &n.id))
+                    .max_height(70.)
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), 70.],
+                            TextEdit::multiline(&mut text)
+                                .id_salt(("remark", &n.id))
+                                .char_limit(200000)
+                                .hint_text("＋ 添加备注"),
+                        )
+                    })
+                    .inner;
+                if field.changed() {
+                    if self
+                        .albums
+                        .remark
+                        .as_ref()
+                        .is_some_and(|(id, _)| id != &n.id)
+                        && !self.flush_remarks()
+                    {
+                        return;
+                    }
+                    self.albums.remark = Some((n.id.clone(), text));
+                }
+                if field.lost_focus() {
+                    self.flush_remarks();
+                }
+            });
+    }
+
+    pub(super) fn album_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(mut name) = self.albums.create.take() {
+            let modal = egui::Modal::new("create-title".into()).show(ctx, |ui| {
+                ui.heading("新建标题");
+                ui.add(
+                    TextEdit::singleline(&mut name)
+                        .char_limit(160)
+                        .hint_text("例如：增长率与增长量"),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(!name.trim().is_empty(), Button::new("创建并打开"))
+                        .clicked()
+                    {
+                        self.select_album(name.trim().to_owned());
+                        ui.close();
+                    }
+                });
+            });
+            if !modal.should_close() {
+                self.albums.create = Some(name);
+            }
+        }
+        if let Some((title, image)) = &self.albums.enlarged {
+            let modal = egui::Modal::new("full-image".into()).show(ctx, |ui| {
+                ui.set_width(ctx.content_rect().width() * 0.82);
+                ui.heading(title);
+                fit_image(ui, image, ctx.content_rect().height() * 0.72);
+                if ui.button("关闭").clicked() {
+                    ui.close();
+                }
+            });
+            if modal.should_close() {
+                self.albums.enlarged = None;
+            }
+        }
+        if self.albums.exporting {
+            let mut format = None;
+            let modal = egui::Modal::new("album-export".into()).show(ctx, |ui| {
+                ui.heading("按标题导出");
+                ui.radio_value(
+                    &mut self.albums.all_titles,
+                    false,
+                    "当前标题下的全部截图与备注",
+                );
+                ui.radio_value(
+                    &mut self.albums.all_titles,
+                    true,
+                    "所有截图标题，按标题分章节",
+                );
+                let scope =
+                    (!self.albums.all_titles).then_some(self.io.library.current_title.as_str());
+                let count = self.io.library.shots(scope).count();
+                ui.label(format!("共 {count} 张截图，包含标题备注和逐图备注"));
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        ui.close();
+                    }
+                    if ui.button("导出 Word").clicked() {
+                        format = Some(false);
+                    }
+                    if ui.button("导出 PDF").clicked() {
+                        format = Some(true);
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.albums.exporting = false;
+            }
+            if let Some(pdf) = format {
+                self.albums.exporting = false;
+                let library = self.io.library.clone();
+                let scope = (!self.albums.all_titles).then(|| library.current_title.clone());
+                let dir = self.io.folder.join("materials");
+                self.worker(ctx, move || {
+                    let ext = if pdf { "pdf" } else { "docx" };
+                    let name = scope
+                        .as_deref()
+                        .unwrap_or("全部学习截图")
+                        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+                    let Some(path) = rfd::FileDialog::new()
+                        .add_filter(ext, &[ext])
+                        .set_file_name(format!("{name}.{ext}"))
+                        .save_file()
+                    else {
+                        return Ok(FileResult::Cancelled);
+                    };
+                    library.export_titles(scope.as_deref(), &dir, &path, pdf)?;
+                    Ok(FileResult::Finished("截图与备注已按标题导出。".into()))
+                });
+            }
+        }
+    }
+
+    pub(super) fn picture_editor(&mut self, ctx: &egui::Context, mut draft: Draft) {
+        let mut save = false;
+        let mut more = false;
+        let mut cancel = false;
+        egui::Modal::new("picture-editor".into()).show(ctx, |ui| {
+            ui.set_width(440.);
+            ui.heading("添加截图");
+            ui.label("保存到标题");
+            egui::ComboBox::from_id_salt("target-title")
+                .width(430.)
+                .selected_text(if draft.new_title {
+                    "＋ 新建标题"
+                } else {
+                    &draft.note.title
+                })
+                .show_ui(ui, |ui| {
+                    for title in self.io.library.titles.keys() {
+                        if ui
+                            .selectable_label(!draft.new_title && title == &draft.note.title, title)
+                            .clicked()
+                        {
+                            draft.new_title = false;
+                            draft.note.title = title.clone();
+                        }
+                    }
+                    if ui
+                        .selectable_label(draft.new_title, "＋ 新建标题")
+                        .clicked()
+                        && !draft.new_title
+                    {
+                        draft.new_title = true;
+                        draft.note.title.clear();
+                    }
+                });
+            if draft.new_title {
+                ui.add(
+                    TextEdit::singleline(&mut draft.note.title)
+                        .char_limit(160)
+                        .hint_text("输入新标题")
+                        .desired_width(f32::INFINITY),
+                );
+            }
+            if let Some(image) = &draft.preview {
+                fit_image(
+                    ui,
+                    image,
+                    (ctx.content_rect().height() - 370.).clamp(75., 210.),
+                );
+            }
+            ui.label("这张截图的备注（选填）");
+            ui.add(
+                TextEdit::multiline(&mut draft.note.body)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .char_limit(200000)
+                    .hint_text("记录重点，或稍后补充"),
+            );
+            if !draft.error.is_empty() {
+                ui.label(&draft.error);
+            }
+            ui.horizontal(|ui| {
+                cancel = ui.button("取消").clicked();
+                more = ui.button("保存并继续截图").clicked();
+                save = ui.button("保存截图").clicked();
+            });
+        });
+        if cancel {
+            return;
+        }
+        if save || more {
+            match self.save_note(&draft) {
+                Ok(()) => {
+                    if more {
+                        self.capture(ctx);
+                    }
+                    return;
+                }
+                Err(error) => draft.error = format!("{error:#}"),
+            }
+        }
+        self.draft = Some(draft);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_capture_and_inline_edits_survive_reopening() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("materials");
+        fs::create_dir_all(dir.join("images"))?;
+        let io = AppData::open(temp.path().to_owned(), 0, true)?;
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, io, fs::File::create(temp.path().join("test.lock"))?);
+        for index in 0..3 {
+            app.set_draft(&ctx, app.note_context(), Some(RgbaImage::new(320, 120)));
+            let mut draft = app.draft.take().unwrap();
+            if index == 0 {
+                assert!(draft.new_title);
+                draft.note.title = "学习重点".into();
+            } else {
+                assert_eq!(draft.note.title, "学习重点");
+                assert!(draft.note.body.is_empty());
+            }
+            app.save_note(&draft)?;
+        }
+        let id = app.io.library.notes[1].id.clone();
+        app.albums.intro = Some(("学习重点".into(), "课堂总结".into()));
+        app.albums.remark = Some((id, "第二张批注".into()));
+        app.select_album("另一节课".into());
+        app.select_album("学习重点".into());
+        let library = Library::load(&dir)?;
+        assert_eq!(library.titles["学习重点"], "课堂总结");
+        assert_eq!(library.notes[1].body, "第二张批注");
+        assert_eq!(library.shots(Some("学习重点")).count(), 3);
+        assert_eq!(library.shots(Some("另一节课")).count(), 0);
+        for width in [740., 1050.] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 650.),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ScrollArea::vertical().show(ui, |ui| app.library(ui));
+                });
+            });
+            assert!(!output.shapes.is_empty());
+            assert!(app.albums.thumbnails.values().all(Option::is_some));
+            assert!(app.albums.thumbnails.len() >= 2);
+        }
+        Ok(())
+    }
+}

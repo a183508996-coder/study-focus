@@ -218,3 +218,61 @@ fn native_pdf_export() -> Result<()> {
         export_sample(temp.path(), true)
     }
 }
+
+#[test]
+fn screenshot_titles_survive_migration_and_export_in_order() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path();
+    fs::create_dir_all(folder.join("images"))?;
+    let profile = plan();
+    let mut shots = Vec::new();
+    for (i, (title, body)) in [
+        ("增长率", "第二张备注"),
+        ("其他标题", "其他备注"),
+        ("增长率", "第一张备注"),
+        ("增长率", "已删除备注"),
+        ("增长率", "独立笔记"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut note = materials::Note::new(&profile, None);
+        note.title = title.into();
+        note.body = body.into();
+        note.is_deleted = i == 3;
+        note.created_at -= chrono::Duration::days(i as i64);
+        if i != 4 {
+            let image = RgbaImage::from_pixel(320, 150, Rgba([40, 100 + i as u8 * 30, 140, 255]));
+            note.image_file = Some(materials::persist_image(folder, &image)?);
+        }
+        shots.push(note);
+    }
+    fs::write(
+        folder.join("materials-v1.json"),
+        serde_json::to_vec(&json!({"Version":1,"Notes":shots}))?,
+    )?;
+    let mut library = materials::Library::load(folder)?;
+    assert_eq!(library.titles.len(), 2);
+    assert_eq!(library.current_title, "增长率");
+    library.titles.insert("增长率".into(), "章节总结".into());
+    library.save(folder)?;
+    let library = materials::Library::load(folder)?;
+    for (scope, total) in [(Some("增长率"), 2), (None, 3)] {
+        assert_eq!(library.shots(scope).count(), total);
+        let output = folder.join("grouped.docx");
+        library.export_titles(scope, folder, &output, false)?;
+        let doc = docx_rs::read_docx(&fs::read(&output)?)?.json();
+        assert!(doc.find("章节总结").unwrap() < doc.find("第一张备注").unwrap());
+        assert!(doc.find("第一张备注").unwrap() < doc.find("第二张备注").unwrap());
+        assert_eq!(doc.contains("其他备注"), scope.is_none());
+        assert!(!doc.contains("已删除备注") && !doc.contains("独立笔记"));
+        if let Some(dir) = std::env::var_os("STUDY_FOCUS_TEST_EXPORT") {
+            let dir = PathBuf::from(dir);
+            fs::create_dir_all(&dir)?;
+            let name = if scope.is_some() { "single" } else { "all" };
+            fs::copy(output, dir.join(format!("{name}.docx")))?;
+            library.export_titles(scope, folder, &dir.join(format!("{name}.pdf")), true)?;
+        }
+    }
+    Ok(())
+}
