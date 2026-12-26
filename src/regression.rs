@@ -277,7 +277,7 @@ fn screenshot_titles_survive_migration_and_export_in_order() -> Result<()> {
         assert!(doc.find("章节总结").unwrap() < doc.find("第二张备注").unwrap());
         assert!(doc.find("第二张备注").unwrap() < doc.find("第一张备注").unwrap());
         assert_eq!(doc.contains("其他备注"), scope.is_none());
-        assert!(!doc.contains("已删除备注") && !doc.contains("独立笔记"));
+        assert!(!doc.contains("已删除备注") && doc.contains("独立笔记"));
         if let Some(dir) = std::env::var_os("STUDY_FOCUS_TEST_EXPORT") {
             let dir = PathBuf::from(dir);
             fs::create_dir_all(&dir)?;
@@ -306,5 +306,147 @@ fn reminder_preferences_round_trip_and_upgrade() -> Result<()> {
     let restored: Profile = serde_json::from_slice(&serde_json::to_vec(&profile)?)?;
     assert!(restored.sound);
     assert_eq!((restored.tone, restored.volume), (Tone::Water, 24));
+    Ok(())
+}
+
+#[test]
+fn open_ended_keeps_focus_without_break_or_deadline() -> Result<()> {
+    let p = Profile {
+        open_ended: true,
+        ..plan()
+    };
+    let mut s = Session::new(p, Some(TEST_PASSWORD))?;
+    assert!(!s.advance(86401.25));
+    assert_eq!(s.clock(), 86401.);
+    assert_eq!(s.phase, Phase::Study);
+    assert!(s.active());
+    assert!(s.authorize(Action::Stop, None).is_err());
+    s.paused = true;
+    s.advance(60.);
+    let tmp = tempfile::tempdir()?;
+    let file = tmp.path().join("state.json");
+    let mut state = State {
+        session: Some(s),
+        ..State::default()
+    };
+    state.app_notes.insert("sample.exe".into(), "上课".into());
+    study::save_json(&file, &state)?;
+    let mut back = State::load(&file, &file)?;
+    assert_eq!(back.app_notes["sample.exe"], "上课");
+    let s = back.session.as_mut().unwrap();
+    assert!(s.paused);
+    assert_eq!(s.clock(), 86401.);
+    s.paused = false;
+    s.advance(18.75);
+    s.authorize(Action::Stop, Some(TEST_PASSWORD))?;
+    back.finish("Completed");
+    assert_eq!(back.history[0].focus_seconds, 86420.);
+    assert_eq!(back.history[0].planned_lessons, 0);
+    assert_eq!(back.history[0].break_seconds, 0.);
+    Ok(())
+}
+
+#[test]
+fn title_trash_preserves_topics_and_prior_deletions() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let mut lib = materials::Library::load(dir)?;
+    for (i, t) in ["经济学", "经济学", "英语", "经济学"].iter().enumerate() {
+        let mut n = materials::Note::new(&plan(), None);
+        n.title = t.to_string();
+        n.topic = "重点".to_string();
+        n.is_deleted = i == 3;
+        n.body = format!("demo{i}");
+        lib.register(&n);
+        lib.notes.push(n);
+    }
+    lib.titles.insert("经济学".into(), "总结".into());
+    lib.current_title = "经济学".into();
+    lib.trash_title("经济学");
+    lib.save(dir)?;
+    let mut lib = materials::Library::load(dir)?;
+    assert_eq!(lib.current_title, "英语");
+    assert_eq!(lib.removed[0].ids.len(), 2);
+    lib.titles.insert("经济学".into(), "新标题".into());
+    lib.restore_title(0);
+    lib.save(dir)?;
+    let lib = materials::Library::load(dir)?;
+    assert_eq!(lib.titles[&lib.current_title], "总结");
+    assert_eq!(lib.titles["经济学"], "新标题");
+    assert_eq!(lib.topics[&lib.current_title], ["重点"]);
+    assert!(lib.notes[3].is_deleted);
+    assert!(!lib.notes[1].is_deleted);
+    assert_eq!(lib.notes[1].title, lib.current_title);
+    assert!(crate::platform::app_description("node.exe").contains("JavaScript"));
+    Ok(())
+}
+
+#[test]
+fn upgrade_backup_is_immutable() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir_all(root.join("materials/images"))?;
+    fs::write(root.join("materials/images/shot.png"), b"demo")?;
+    fs::write(root.join("study-data-rust-v3.json"), b"original")?;
+    study::snapshot_legacy(root)?;
+    fs::write(root.join("study-data-rust-v3.json"), b"new")?;
+    study::snapshot_legacy(root)?;
+    let snapshot = root.join("before-0.7.0");
+    assert_eq!(
+        fs::read(snapshot.join("study-data-rust-v3.json"))?,
+        b"original"
+    );
+    assert_eq!(
+        fs::read(snapshot.join("materials/images/shot.png"))?,
+        b"demo"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "Use an explicit local data directory to verify migration without changing it"]
+fn isolated_upgrade_round_trip() -> Result<()> {
+    let Some(root) = std::env::var_os("SF_VERIFY_SOURCE").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let tmp = tempfile::tempdir()?;
+    let target = tmp.path();
+    let data = target.join("study-data-rust-v3.json");
+    let dir = target.join("materials");
+    fs::create_dir_all(dir.join("images"))?;
+    fs::copy(root.join("study-data-rust-v3.json"), &data)?;
+    fs::copy(
+        root.join("materials/materials-v1.json"),
+        dir.join("materials-v1.json"),
+    )?;
+    for f in fs::read_dir(root.join("materials/images"))? {
+        let f = f?;
+        if f.file_type()?.is_file() {
+            fs::copy(f.path(), dir.join("images").join(f.file_name()))?;
+        }
+    }
+    study::snapshot_legacy(target)?;
+    let before = State::load(&data, &data)?;
+    let old = materials::Library::load(&dir)?;
+    study::save_json(&data, &before)?;
+    old.save(&dir)?;
+    let after = State::load(&data, &data)?;
+    let new = materials::Library::load(&dir)?;
+    assert!(serde_json::to_value(&before)? == serde_json::to_value(&after)?);
+    assert!(serde_json::to_value(&old)? == serde_json::to_value(&new)?);
+    let mut decoded = 0;
+    for n in &new.notes {
+        if let Some(bytes) = n.image(&dir)? {
+            materials::decode_image(&bytes)?;
+            decoded += 1;
+        }
+    }
+    println!(
+        "Verified {} history records, {} presets, {} library entries and {} images",
+        before.history.len(),
+        before.profiles.len(),
+        new.notes.len(),
+        decoded
+    );
     Ok(())
 }

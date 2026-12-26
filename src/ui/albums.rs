@@ -12,6 +12,11 @@ pub(super) struct Albums {
     #[cfg(test)]
     targets: HashMap<usize, egui::Pos2>,
     pub(super) browse_all: bool,
+    pub(super) map: bool,
+    pub(super) filter: String,
+    pub(super) delete_title: Option<String>,
+    pub(super) topic: Option<String>,
+    pub(super) associate: bool,
     create: Option<String>,
     exporting: bool,
     all_titles: bool,
@@ -23,12 +28,17 @@ pub(super) struct Albums {
 
 impl Albums {
     pub(super) fn modal(&self) -> bool {
-        self.create.is_some() || self.exporting || self.enlarged.is_some()
+        self.delete_title.is_some()
+            || self.topic.is_some()
+            || self.associate
+            || self.create.is_some()
+            || self.exporting
+            || self.enlarged.is_some()
     }
 }
 
 impl App {
-    fn update_library(&mut self, modify: impl FnOnce(&mut Library)) -> bool {
+    pub(super) fn update_library(&mut self, modify: impl FnOnce(&mut Library)) -> bool {
         let mut next = self.io.library.clone();
         modify(&mut next);
         match next.save(&self.io.folder.join("materials")) {
@@ -43,13 +53,14 @@ impl App {
         }
     }
 
-    fn select_album(&mut self, title: String) {
+    pub(super) fn select_album(&mut self, title: String) {
         if self.flush_remarks()
             && self.update_library(|lib| {
                 lib.titles.entry(title.clone()).or_default();
                 lib.current_title = title;
             })
         {
+            self.albums.filter.clear();
             self.albums.thumbnails.clear();
         }
     }
@@ -80,7 +91,23 @@ impl App {
     pub(super) fn library(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let mut all = self.albums.browse_all;
-            ui.selectable_value(&mut all, false, "按标题看截图");
+            if ui
+                .selectable_label(!all && !self.albums.map, "截图与笔记")
+                .clicked()
+                && self.flush_remarks()
+            {
+                all = false;
+                self.albums.map = false;
+                self.albums.filter.clear();
+            }
+            if ui
+                .selectable_label(!all && self.albums.map, "思维导图")
+                .clicked()
+                && self.flush_remarks()
+            {
+                all = false;
+                self.albums.map = true;
+            }
             ui.selectable_value(&mut all, true, "全部资料与回收站");
             if all != self.albums.browse_all && self.flush_remarks() {
                 self.albums.browse_all = all;
@@ -88,12 +115,28 @@ impl App {
         });
         ui.separator();
         if self.albums.browse_all {
+            let mut restore = None;
+            for (i, t) in self.io.library.removed.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("已删除标题 · {} · {} 条资料", t.title, t.ids.len()));
+                    if ui.button("恢复整组").clicked() {
+                        restore = Some(i)
+                    }
+                });
+            }
+            if let Some(i) = restore
+                && self.update_library(|l| l.restore_title(i))
+            {
+                self.albums.filter.clear();
+                self.albums.browse_all = false;
+                self.toast = "已恢复标题及资料".into();
+            }
             self.all_materials(ui);
             return;
         }
         let mut counts = BTreeMap::<String, usize>::new();
         for note in &self.io.library.notes {
-            if !note.is_deleted && note.image_file.is_some() {
+            if !note.is_deleted {
                 *counts.entry(note.title.clone()).or_default() += 1;
             }
         }
@@ -116,7 +159,7 @@ impl App {
                         .show(ui, |ui| {
                             for title in titles {
                                 let count = counts.get(&title).copied().unwrap_or_default();
-                                let label = format!("{title}  ·  {count} 张");
+                                let label = format!("{title}  ·  {count} 条");
                                 if ui
                                     .add_sized(
                                         [185., 38.],
@@ -142,11 +185,12 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.weak(format!(
-                        "{} 张截图",
+                        "{} 条资料",
                         counts.get(&title).copied().unwrap_or_default()
                     ));
-                    if ui.button("区域截图").clicked() {
-                        self.capture(ui.ctx());
+                    if !title.is_empty() && ui.button("删除标题").clicked() && self.flush_remarks()
+                    {
+                        self.albums.delete_title = Some(title.clone());
                     }
                     if ui
                         .add_enabled(self.can_capture(), Button::new("导入图片"))
@@ -166,7 +210,9 @@ impl App {
                 if title.is_empty() {
                     return;
                 }
-                ui.weak("单击查看大图，拖到另一张截图上调整顺序");
+                if !self.albums.map {
+                    ui.weak("单击查看大图，拖动截图调整顺序");
+                }
                 ui.label("标题备注");
                 let mut intro = self
                     .albums
@@ -188,11 +234,63 @@ impl App {
                     self.flush_remarks();
                 }
                 ui.separator();
-                let ordered = self.io.library.album_indices(&title, false);
+                if self.albums.map {
+                    self.draw_map(ui, &title);
+                }
+                let filter = self.albums.filter.clone();
+                let mut ordered = self.io.library.album_indices(&title, false);
+                ordered.retain(|&i| filter.is_empty() || self.io.library.notes[i].topic == filter);
+                let text: Vec<_> = self
+                    .io
+                    .library
+                    .notes
+                    .iter()
+                    .filter(|n| {
+                        !n.is_deleted
+                            && n.title == title
+                            && n.image_file.is_none()
+                            && (filter.is_empty() || n.topic == filter)
+                    })
+                    .cloned()
+                    .collect();
+                if !text.is_empty() {
+                    ScrollArea::vertical()
+                        .id_salt(("text", &title))
+                        .max_height(175.)
+                        .show(ui, |ui| {
+                            for n in text {
+                                ui.push_id(&n.id, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.strong("文字笔记");
+                                        ui.weak(n.created_at.format("%m-%d %H:%M").to_string());
+                                        if !n.topic.is_empty() {
+                                            ui.label(&n.topic);
+                                        }
+                                        if ui.small_button("编辑").clicked() && self.flush_remarks()
+                                        {
+                                            self.set_draft(ui.ctx(), n.clone(), None);
+                                        }
+                                        if ui.small_button("删除").clicked() && self.flush_remarks()
+                                        {
+                                            self.update_library(|l| {
+                                                if let Some(item) =
+                                                    l.notes.iter_mut().find(|item| item.id == n.id)
+                                                {
+                                                    item.is_deleted = true
+                                                }
+                                            });
+                                        }
+                                    });
+                                    ui.label(&n.body);
+                                    ui.separator();
+                                });
+                            }
+                        });
+                }
                 let columns = if ui.available_width() > 540. { 2 } else { 1 };
                 let rows = (ordered.len() + 1).div_ceil(columns);
                 ScrollArea::vertical()
-                    .id_salt(("album", title))
+                    .id_salt(("album", title, filter))
                     .max_height((ui.available_height() - 10.).max(330.))
                     .show_rows(ui, 305., rows, |ui, range| {
                         if let Some(drag) = egui::DragAndDrop::payload::<DragShot>(ui.ctx())
@@ -319,8 +417,9 @@ impl App {
                     },
                 );
                 ui.weak(format!(
-                    "截图 {number}  ·  {}",
-                    n.created_at.format("%m-%d %H:%M")
+                    "截图 {number}  ·  {}   {:.16}",
+                    n.created_at.format("%m-%d %H:%M"),
+                    n.topic
                 ));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.;
@@ -413,6 +512,7 @@ impl App {
     }
 
     pub(super) fn album_dialogs(&mut self, ctx: &egui::Context) {
+        self.map_dialogs(ctx);
         if let Some(mut name) = self.albums.create.take() {
             let modal = egui::Modal::new("create-title".into()).show(ctx, |ui| {
                 ui.heading("新建标题");
@@ -426,7 +526,11 @@ impl App {
                         ui.close();
                     }
                     if ui
-                        .add_enabled(!name.trim().is_empty(), Button::new("创建并打开"))
+                        .add_enabled(
+                            !name.trim().is_empty()
+                                && !self.io.library.titles.contains_key(name.trim()),
+                            Button::new("创建并打开"),
+                        )
                         .clicked()
                     {
                         self.select_album(name.trim().to_owned());
@@ -458,17 +562,26 @@ impl App {
                 ui.radio_value(
                     &mut self.albums.all_titles,
                     false,
-                    "当前标题下的全部截图与备注",
+                    "当前标题下的截图、备注与文字笔记",
                 );
-                ui.radio_value(
-                    &mut self.albums.all_titles,
-                    true,
-                    "所有截图标题，按标题分章节",
-                );
+                ui.radio_value(&mut self.albums.all_titles, true, "所有资料，按标题分章节");
                 let scope =
                     (!self.albums.all_titles).then_some(self.io.library.current_title.as_str());
                 let count = self.io.library.shots(scope).count();
-                ui.label(format!("共 {count} 张截图，包含标题备注和逐图备注"));
+                let texts = self
+                    .io
+                    .library
+                    .notes
+                    .iter()
+                    .filter(|n| {
+                        !n.is_deleted
+                            && n.image_file.is_none()
+                            && scope.is_none_or(|s| s == n.title)
+                    })
+                    .count();
+                ui.label(format!(
+                    "{count} 张截图 · {texts} 篇笔记，包含标题和逐图备注"
+                ));
                 ui.horizontal(|ui| {
                     if ui.button("取消").clicked() {
                         ui.close();
@@ -531,6 +644,9 @@ impl App {
                             .clicked()
                         {
                             draft.new_title = false;
+                            if draft.note.title != *title {
+                                draft.note.topic.clear();
+                            }
                             draft.note.title = title.clone();
                         }
                     }
@@ -541,6 +657,7 @@ impl App {
                     {
                         draft.new_title = true;
                         draft.note.title.clear();
+                        draft.note.topic.clear();
                     }
                 });
             if draft.new_title {
@@ -555,9 +672,10 @@ impl App {
                 fit_image(
                     ui,
                     image,
-                    (ctx.content_rect().height() - 370.).clamp(75., 210.),
+                    (ctx.content_rect().height() - 440.).clamp(75., 210.),
                 );
             }
+            self.topic_picker(ui, &mut draft.note);
             ui.label("这张截图的备注（选填）");
             ui.add(
                 TextEdit::multiline(&mut draft.note.body)

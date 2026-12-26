@@ -17,7 +17,9 @@ test('block page distinguishes study, break and pause; return requires released 
     await import('./blocked.js'); await settle();
     assert.match(node('#status').textContent, /第 1\/2 节/);
     await node('#retry').onclick(); assert.equal(navigations.length, 0);
-    response = { ...response, active: false, phase: 'break' };
+    response = {...response,openEnded:true,elapsedSeconds:130};
+    await node('#retry').onclick();assert.match(node('#status').textContent,/已专注 2 分钟/);
+    response = { ...response, openEnded:false, active: false, phase: 'break' };
     await node('#retry').onclick();
     assert.equal(navigations.at(-1), original);
     assert.match(node('#status').textContent, /课间休息/);

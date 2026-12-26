@@ -41,7 +41,16 @@ fn text_result(data: Value) -> Value {
 impl Server {
     fn call(&self, name: &str, args: &Value) -> Result<Value> {
         let dir = self.root.join("materials");
-        let library = Library::load(&dir)?;
+        let mut library = Library::load(&dir)?;
+        // The existing MCP contract is limited to screenshot groups.
+        library.notes.retain(|n| n.image_file.is_some());
+        let names: std::collections::HashSet<_> = library
+            .notes
+            .iter()
+            .filter(|n| !n.is_deleted)
+            .map(|n| &n.title)
+            .collect();
+        library.titles.retain(|t, _| names.contains(t));
         let requested = args
             .get("title")
             .map(|v| v.as_str().context("标题必须为字符串"))

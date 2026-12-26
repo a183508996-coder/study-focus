@@ -164,3 +164,90 @@ pub fn desktop_capture() -> Result<RgbaImage> {
             .context("无法构建截图")
     }
 }
+
+fn product_name(path: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let file = wide(path);
+    // Query pointers reference the version buffer, which stays alive through string conversion.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(file.as_ptr(), null_mut());
+        if size == 0 || size > 2_000_000 {
+            return None;
+        }
+        let mut buf = vec![0u32; size.div_ceil(4) as usize];
+        if GetFileVersionInfoW(file.as_ptr(), 0, size, buf.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let mut ptr = null_mut();
+        let mut len = 0;
+        let data = buf.as_ptr().cast();
+        if VerQueryValueW(
+            data,
+            wide(r"\VarFileInfo\Translation").as_ptr(),
+            &mut ptr,
+            &mut len,
+        ) == 0
+            || len < 4
+            || ptr.is_null()
+        {
+            return None;
+        }
+        let pair = ptr.cast::<[u16; 2]>().read_unaligned();
+        for field in ["ProductName", "FileDescription"] {
+            let key = wide(&format!(
+                r"\StringFileInfo\{:04x}{:04x}\{field}",
+                pair[0], pair[1]
+            ));
+            if VerQueryValueW(data, key.as_ptr(), &mut ptr, &mut len) != 0
+                && !ptr.is_null()
+                && len > 1
+                && len < 1024
+            {
+                let name = String::from_utf16_lossy(std::slice::from_raw_parts(
+                    ptr.cast::<u16>(),
+                    len as usize - 1,
+                ));
+                if !name.trim().is_empty() {
+                    return Some(name.trim().chars().take(60).collect());
+                }
+            }
+        }
+    }
+    None
+}
+pub fn app_description(path: &str) -> String {
+    let name = basename(path);
+    let hint = match name.as_str() {
+        "msedge" | "chrome" | "firefox" | "brave" => "网页浏览器",
+        "code" => "VS Code 代码编辑器",
+        "wps" | "winword" => "文档编辑",
+        "et" | "excel" => "电子表格",
+        "wpp" | "powerpnt" => "演示文稿",
+        "acrord32" | "acrobat" => "PDF 阅读器",
+        "node" => "JavaScript 运行环境",
+        "node_repl" => "Node 交互环境",
+        "chatgpt" => "AI 助手",
+        "codex" => "编程助手",
+        "codex-code-mode-host" => "Codex 代码执行组件",
+        "codex-computer-use-swift" => "Codex 电脑操作组件",
+        "coretelemetryplugin" => "遥测组件",
+        "messagingplugin" => "消息组件",
+        "defendersessionhelper" => "Defender 会话组件",
+        "uv" => "Python 环境管理",
+        "python" | "pythonw" => "Python 运行环境",
+        "explorer" => "Windows 资源管理器",
+        "msedgewebview2" => "嵌入式网页组件",
+        "wechat" | "weixin" => "微信",
+        "notepad" => "记事本",
+        _ => "",
+    };
+    match (product_name(path), hint) {
+        (Some(product), "") => product,
+        (Some(product), _) => format!("{product} · {hint}"),
+        (None, "") => "未提供产品信息 · 可自填备注".into(),
+        _ => hint.into(),
+    }
+}

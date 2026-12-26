@@ -32,6 +32,8 @@ pub struct Note {
     pub is_deleted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album_position: Option<usize>,
+    #[serde(default)]
+    pub topic: String,
 }
 
 impl Note {
@@ -50,13 +52,16 @@ impl Note {
             profile_id: profile.id.clone(),
             profile_name: profile.name.clone(),
             session_id: session.map(|current| current.record.id.clone()),
-            lesson: session.map(|current| current.lesson),
+            lesson: session
+                .filter(|s| !s.profile.open_ended)
+                .map(|current| current.lesson),
             source_url: String::new(),
             image_file: None,
             created_at: now,
             updated_at: now,
             is_deleted: false,
             album_position: None,
+            topic: String::new(),
         }
     }
 
@@ -64,6 +69,10 @@ impl Note {
         ensure!(
             !self.title.trim().is_empty() && self.title.chars().count() <= 160,
             "标题需要 1–160 个字"
+        );
+        ensure!(
+            self.topic.chars().count() <= 48 && !self.topic.chars().any(char::is_control),
+            "知识点最多 48 字"
         );
         ensure!(self.body.chars().count() <= 200_000, "正文最多 20 万字");
         ensure!(
@@ -143,6 +152,10 @@ fn valid_image_name(name: &str) -> bool {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Library {
+    #[serde(default)]
+    pub topics: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub removed: Vec<RemovedTitle>,
     pub version: u32,
     pub notes: Vec<Note>,
     #[serde(default)]
@@ -151,7 +164,69 @@ pub struct Library {
     pub current_title: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RemovedTitle {
+    pub title: String,
+    pub summary: String,
+    pub topics: Vec<String>,
+    pub ids: Vec<String>,
+}
 impl Library {
+    pub fn trash_title(&mut self, title: &str) {
+        let Some(summary) = self.titles.remove(title) else {
+            return;
+        };
+        let topics = self.topics.remove(title).unwrap_or_default();
+        let ids = self
+            .notes
+            .iter_mut()
+            .filter(|n| n.title == title && !n.is_deleted)
+            .map(|n| {
+                n.is_deleted = true;
+                n.id.clone()
+            })
+            .collect();
+        self.removed.push(RemovedTitle {
+            title: title.into(),
+            summary,
+            topics,
+            ids,
+        });
+        if self.current_title == title {
+            self.current_title = self.titles.keys().next().cloned().unwrap_or_default()
+        }
+    }
+    pub fn restore_title(&mut self, index: usize) {
+        let old = self.removed.remove(index);
+        let mut title = old.title.clone();
+        let mut i = 1;
+        while self.titles.contains_key(&title) {
+            title = format!(
+                "{}（恢复 {i}）",
+                old.title.chars().take(142).collect::<String>()
+            );
+            i += 1;
+        }
+        let ids: std::collections::HashSet<_> = old.ids.into_iter().collect();
+        for n in &mut self.notes {
+            if n.is_deleted && ids.contains(&n.id) {
+                n.title = title.clone();
+                n.is_deleted = false;
+            }
+        }
+        self.topics.insert(title.clone(), old.topics);
+        self.titles.insert(title.clone(), old.summary);
+        self.current_title = title;
+    }
+    pub fn register(&mut self, n: &Note) {
+        self.titles.entry(n.title.clone()).or_default();
+        if !n.topic.is_empty() {
+            let list = self.topics.entry(n.title.clone()).or_default();
+            if !list.contains(&n.topic) {
+                list.push(n.topic.clone())
+            }
+        }
+    }
     // Unsorted legacy shots and new captures follow any manually positioned shots.
     pub fn album_indices(&self, title: &str, include_deleted: bool) -> Vec<usize> {
         let mut indices: Vec<_> = self
@@ -206,9 +281,13 @@ impl Library {
     }
 
     fn grouped_entries(&self, scope: Option<&str>, dir: &Path) -> Result<Vec<Entry>> {
-        let mut notes: Vec<_> = self.shots(scope).collect();
-        notes.sort_by_key(|n| (&n.title, n.order_key()));
-        ensure!(notes.len() <= 1000, "单次最多导出 1000 张截图，请分批导出");
+        let mut notes: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|n| !n.is_deleted && scope.is_none_or(|s| s == n.title))
+            .collect();
+        notes.sort_by_key(|n| (&n.title, n.image_file.is_none(), n.order_key()));
+        ensure!(notes.len() <= 1000, "单次最多导出 1000 条资料，请分批导出");
         let mut total = 0;
         let mut entries = Vec::new();
         let mut cursor = notes.into_iter().peekable();
@@ -224,7 +303,14 @@ impl Library {
                 ensure!(total <= 160_000_000, "截图合计超过 160 MB，请分批导出");
                 number += 1;
                 let mut note = note.clone();
-                note.title = format!("截图 {number}");
+                note.title = if image.is_some() {
+                    format!("截图 {number}")
+                } else {
+                    "文字笔记".into()
+                };
+                if !note.topic.is_empty() {
+                    note.title.push_str(&format!(" · {}", note.topic))
+                }
                 entries.push(Entry {
                     note,
                     group: title.clone(),
@@ -270,6 +356,8 @@ impl Library {
     pub fn load(dir: &Path) -> Result<Self> {
         let mut library = read_optional::<Self>(&dir.join("materials-v1.json"))?.unwrap_or(Self {
             version: 1,
+            topics: Default::default(),
+            removed: vec![],
             notes: vec![],
             titles: Default::default(),
             current_title: String::new(),
@@ -280,7 +368,7 @@ impl Library {
         );
 
         for note in &library.notes {
-            if note.image_file.is_some() && !note.is_deleted {
+            if !note.is_deleted {
                 library.titles.entry(note.title.clone()).or_default();
             }
         }

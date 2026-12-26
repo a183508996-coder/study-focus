@@ -16,6 +16,8 @@ pub struct Profile {
     pub id: String,
     pub name: String,
     pub goal: String,
+    #[serde(default)]
+    pub open_ended: bool,
     pub lesson_minutes: u32,
     pub lesson_count: u32,
     pub break_minutes: u32,
@@ -39,6 +41,7 @@ impl Default for Profile {
             id: id(),
             name: "我的学习".into(),
             goal: "完成今天的学习任务".into(),
+            open_ended: false,
             lesson_minutes: 45,
             lesson_count: 2,
             break_minutes: 10,
@@ -202,7 +205,11 @@ impl Session {
         let password_hash = password.map(hash_password).transpose()?;
         let now = Local::now();
         Ok(Self {
-            remaining: f64::from(profile.lesson_minutes) * 60.0,
+            remaining: if profile.open_ended {
+                0.
+            } else {
+                f64::from(profile.lesson_minutes) * 60.0
+            },
             record: Record {
                 id: id(),
                 profile_id: profile.id.clone(),
@@ -212,7 +219,11 @@ impl Session {
                 updated_at: now,
                 focus_seconds: 0.0,
                 break_seconds: 0.0,
-                planned_lessons: profile.lesson_count,
+                planned_lessons: if profile.open_ended {
+                    0
+                } else {
+                    profile.lesson_count
+                },
                 completed_lessons: 0,
                 distractions: 0,
                 status: "Running".into(),
@@ -233,7 +244,17 @@ impl Session {
         !self.paused && (self.phase == Phase::Study || !self.profile.free_break)
     }
 
+    pub fn clock(&self) -> f64 {
+        if self.profile.open_ended {
+            self.record.focus_seconds.floor()
+        } else {
+            self.remaining
+        }
+    }
     pub fn progress(&self) -> f64 {
+        if self.profile.open_ended {
+            return 0.;
+        }
         (self.record.focus_seconds
             / (f64::from(self.profile.lesson_minutes * self.profile.lesson_count) * 60.0))
             .clamp(0.0, 1.0)
@@ -241,6 +262,11 @@ impl Session {
 
     pub fn advance(&mut self, mut seconds: f64) -> bool {
         if self.paused || !seconds.is_finite() {
+            return false;
+        }
+        if self.profile.open_ended {
+            self.record.focus_seconds += seconds.max(0.);
+            self.record.updated_at = Local::now();
             return false;
         }
         while seconds > 0.0 {
@@ -332,6 +358,8 @@ pub struct State {
     #[serde(default)]
     pub strict_preference: bool,
     #[serde(default)]
+    pub app_notes: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pub session: Option<Session>,
 }
 
@@ -349,6 +377,7 @@ impl Default for State {
             floating_top: None,
             theme: Theme::System,
             strict_preference: false,
+            app_notes: Default::default(),
             session: None,
         }
     }
@@ -380,7 +409,12 @@ impl State {
         if let Some(session) = &state.session {
             session.profile.validate()?;
             ensure!(
-                session.remaining.is_finite() && session.remaining > 0.0,
+                session.remaining.is_finite()
+                    && if session.profile.open_ended {
+                        session.remaining == 0. && session.phase == Phase::Study
+                    } else {
+                        session.remaining > 0.0
+                    },
                 "计划检查点无效"
             );
         }
@@ -448,5 +482,45 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
     staged.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+// Called under the application's exclusive data-directory lock, before the first write.
+pub fn snapshot_legacy(root: &Path) -> Result<()> {
+    let target = root.join("before-0.7.0");
+    if target.exists() {
+        return Ok(());
+    }
+    let files = [
+        "study-data-rust-v3.json",
+        "study-data-v2.json",
+        "materials/materials-v1.json",
+    ];
+    if !files.iter().any(|n| root.join(n).exists()) {
+        return Ok(());
+    }
+    let pending = tempfile::Builder::new()
+        .prefix("backup-")
+        .tempdir_in(root)?;
+    let images = pending.path().join("materials/images");
+    fs::create_dir_all(&images)?;
+    for name in files {
+        for suffix in ["", ".bak"] {
+            let rel = format!("{name}{suffix}");
+            if root.join(&rel).try_exists()? {
+                fs::copy(root.join(&rel), pending.path().join(rel))?;
+            }
+        }
+    }
+    let dir = root.join("materials/images");
+    if dir.try_exists()? {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if item.file_type()?.is_file() {
+                fs::copy(item.path(), images.join(item.file_name()))?;
+            }
+        }
+    }
+    fs::rename(pending.path(), &target).context("无法创建升级备份，原文件未修改")?;
     Ok(())
 }
