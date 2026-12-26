@@ -1,4 +1,6 @@
 mod albums;
+mod home;
+mod mind;
 use crate::{
     bridge::Bridge,
     materials::{self, Library, Note},
@@ -44,6 +46,9 @@ impl AppData {
             &folder.join("study-data-v2.json"),
         )?;
         let library = Library::load(&folder.join("materials"))?;
+        if !demo {
+            study::snapshot_legacy(&folder)?;
+        }
         let token_path = folder.join("pairing-token.txt");
         let token = if token_path.try_exists()? {
             fs::read_to_string(&token_path)?
@@ -144,6 +149,7 @@ enum Prompt {
 }
 
 enum FileResult {
+    Running(Vec<(String, String)>),
     App(PathBuf),
     ImportPresets(Vec<Profile>),
     OpenImage(Note, RgbaImage),
@@ -226,7 +232,8 @@ pub struct App {
     site_text: String,
     url_to_test: String,
     dirty: bool,
-    apps: Vec<String>,
+    apps: Vec<(String, String)>,
+    home: home::Home,
     show_running: bool,
     toast: String,
     prompt: Option<Prompt>,
@@ -307,6 +314,7 @@ impl App {
             url_to_test: String::new(),
             dirty: false,
             apps: vec![],
+            home: Default::default(),
             show_running: false,
             toast,
             prompt: None,
@@ -344,10 +352,10 @@ impl App {
             json!({
                 "active":session.active() && !self.io.demo,
                 "phase":if session.phase == Phase::Study { "study" } else { "break" },
-                "paused":session.paused, "lessonIndex":session.lesson,
-                "lessonCount":session.profile.lesson_count, "remainingSeconds":session.remaining.ceil(),
+                "paused":session.paused, "openEnded":session.profile.open_ended,"elapsedSeconds":session.record.focus_seconds.floor(),"lessonIndex":if session.profile.open_ended {0} else {session.lesson},
+                "lessonCount":session.record.planned_lessons, "remainingSeconds":session.remaining.ceil(),
                 "goal":session.profile.goal, "presetName":session.profile.name,
-                "rules":session.profile.sites, "progress":session.progress() * 100.0
+                "rules":session.profile.sites, "progress":session.progress()
             })
         } else {
             self.guard.publish(None);
@@ -447,6 +455,9 @@ impl App {
                     if let Some(session) = &mut state.session {
                         session.paused = !session.paused;
                     }
+                }
+                Action::Stop if state.session.as_ref().is_some_and(|s| s.profile.open_ended) => {
+                    state.finish("Completed")
                 }
                 Action::Stop | Action::Exit => state.finish("Stopped"),
             })?;
@@ -604,6 +615,10 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         match self.report(result) {
+            Some(FileResult::Running(apps)) => {
+                self.apps = apps;
+                self.show_running = true;
+            }
             Some(FileResult::App(path)) => self.add_app(&path.to_string_lossy()),
             Some(FileResult::ImportPresets(profiles)) => {
                 let count = profiles.len();
@@ -614,6 +629,7 @@ impl App {
             }
             Some(FileResult::OpenImage(note, photo)) => self.set_draft(ctx, note, Some(photo)),
             Some(FileResult::Capture(note, frame)) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                 let texture = texture(ctx, "capture", &frame);
                 self.capture = Some(Capture {
                     frame,
@@ -628,11 +644,18 @@ impl App {
     }
 
     fn note_context(&self) -> Note {
-        Note::new(&self.profile, self.io.state.session.as_ref())
+        let mut n = Note::new(&self.profile, self.io.state.session.as_ref());
+        n.title = self.io.library.current_title.clone();
+        if self.tab == Tab::Materials && self.albums.map && !self.albums.browse_all {
+            n.topic = self.albums.filter.clone();
+        }
+        n
     }
 
     fn can_capture(&self) -> bool {
-        !self.albums.modal()
+        self.home.panel.is_none()
+            && !self.show_running
+            && !self.albums.modal()
             && !self.busy
             && self.prompt.is_none()
             && self.draft.is_none()
@@ -654,6 +677,7 @@ impl App {
         if !self.flush_remarks() {
             return;
         }
+        self.home.last_shot = None;
         self.capturing = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         ctx.send_viewport_cmd_to(float_id(), egui::ViewportCommand::Visible(false));
@@ -665,7 +689,6 @@ impl App {
     }
 
     fn set_draft(&mut self, ctx: &egui::Context, mut note: Note, image: Option<RgbaImage>) {
-        self.tab = Tab::Materials;
         let preview = image
             .as_ref()
             .map(|image| texture(ctx, "note-editor", image));
@@ -779,7 +802,7 @@ fn install_style(ctx: &egui::Context) {
     for (theme, background, surface, input, text, muted, accent) in [
         (
             egui::Theme::Light,
-            [242, 246, 250],
+            [243, 248, 247],
             [255, 255, 255],
             [255, 255, 255],
             [24, 42, 56],
@@ -788,8 +811,8 @@ fn install_style(ctx: &egui::Context) {
         ),
         (
             egui::Theme::Dark,
-            [20, 27, 35],
-            [28, 38, 48],
+            [17, 32, 38],
+            [26, 44, 51],
             [17, 24, 32],
             [231, 239, 245],
             [164, 187, 202],
@@ -811,7 +834,7 @@ fn install_style(ctx: &egui::Context) {
                 &mut visuals.widgets.hovered,
                 &mut visuals.widgets.active,
             ] {
-                widget.corner_radius = egui::CornerRadius::same(6);
+                widget.corner_radius = egui::CornerRadius::same(10);
             }
         });
     }
@@ -845,33 +868,7 @@ impl eframe::App for App {
             return;
         }
         self.floating(ctx);
-        egui::TopBottomPanel::top("main-header").show(ctx, |ui| {
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                ui.heading(RichText::new("Study Focus").strong());
-                ui.weak(env!("CARGO_PKG_VERSION"));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("写笔记").on_hover_text("Ctrl+Alt+N").clicked() {
-                        self.write_note(ctx);
-                    }
-                    if ui.button("区域截图").on_hover_text("Ctrl+Alt+S").clicked() {
-                        self.capture(ctx);
-                    }
-                });
-            });
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                for (tab, name) in [
-                    (Tab::Plan, "学习计划"),
-                    (Tab::Materials, "学习资料"),
-                    (Tab::History, "学习统计"),
-                    (Tab::Settings, "设置与备份"),
-                ] {
-                    ui.selectable_value(&mut self.tab, tab, name);
-                }
-            });
-            ui.add_space(5.0);
-        });
+        self.navigation(ctx);
         egui::TopBottomPanel::bottom("main-status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.weak(if self.io.demo {
@@ -891,7 +888,7 @@ impl eframe::App for App {
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(16))
             .show(ctx, |ui| {
                 ScrollArea::vertical()
-                    .id_salt("page-scroll")
+                    .id_salt(("page-scroll", self.tab as u8))
                     .show(ui, |ui| match self.tab {
                         Tab::Plan => self.plan(ui),
                         Tab::Materials => self.library(ui),
@@ -902,6 +899,7 @@ impl eframe::App for App {
         if self.tab != Tab::Materials {
             self.flush_remarks();
         }
+        self.home_dialogs(ctx);
         self.show_prompt(ctx);
         self.note_editor(ctx);
         self.album_dialogs(ctx);
@@ -909,276 +907,6 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn plan(&mut self, ui: &mut Ui) {
-        let running = self.io.state.session.is_some();
-        let ctx = ui.ctx().clone();
-        egui::Frame::group(ui.style())
-            .fill(ui.visuals().window_fill)
-            .inner_margin(18)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if let Some(session) = &self.io.state.session {
-                    let paused = session.paused;
-                    let may_skip = session.phase == Phase::Rest && !paused;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(time_text(session.remaining))
-                                .monospace()
-                                .size(44.0)
-                                .strong(),
-                        );
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&session.profile.goal).size(19.0));
-                            ui.weak(session_label(session));
-                        });
-                    });
-                    ui.add(
-                        egui::ProgressBar::new(session.progress() as f32)
-                            .desired_width(ui.available_width())
-                            .show_percentage(),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .button(if paused { "继续学习" } else { "暂停" })
-                            .clicked()
-                        {
-                            self.request_action(Action::Pause, &ctx);
-                        }
-                        if ui.button("结束本次计划").clicked() {
-                            self.request_action(Action::Stop, &ctx);
-                        }
-                        if may_skip && ui.button("结束休息").clicked() {
-                            let result = self.transaction(|state| {
-                                if let Some(session) = &mut state.session {
-                                    session.skip_rest();
-                                }
-                            });
-                            self.report(result);
-                        }
-                    });
-                    if self.io.state.session.as_ref().is_some_and(|session| {
-                        session.active()
-                            && !session.profile.sites.is_empty()
-                            && session
-                                .profile
-                                .apps
-                                .iter()
-                                .map(|app| platform::basename(app))
-                                .any(|browser| {
-                                    matches!(browser.as_str(), "chrome" | "msedge")
-                                        && !self.io.bridge.connected(&browser)
-                                })
-                    }) {
-                        ui.label("浏览器扩展已离线，网页限制可能暂时失效。");
-                    }
-                } else {
-                    ui.heading("准备开始");
-                    ui.label(&self.profile.goal);
-                    ui.horizontal_wrapped(|ui| {
-                        let mut strict = self.io.state.strict_preference;
-                        ui.selectable_value(&mut strict, false, "温和模式");
-                        ui.selectable_value(&mut strict, true, "强制模式");
-                        if strict != self.io.state.strict_preference {
-                            let result = self.transaction(|state| state.strict_preference = strict);
-                            self.report(result);
-                        }
-                        if ui.button(RichText::new("开始学习").strong()).clicked() {
-                            self.start_clicked();
-                        }
-                    });
-                    if self.io.state.strict_preference {
-                        ui.weak("开始时为本次计划设置密码。暂停、提前结束和退出需要验证密码。");
-                    }
-                }
-            });
-        ui.add_space(8.0);
-        ui.add_enabled_ui(!running, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let mut selection = self.io.state.selected_profile_id.clone();
-                profile_combo(
-                    ui,
-                    "plan-profile",
-                    &mut selection,
-                    &self.io.state.profiles,
-                    false,
-                );
-                if selection != self.io.state.selected_profile_id {
-                    self.select_profile(&selection);
-                }
-                if ui.button("新建预设").clicked() && !self.dirty {
-                    self.load_profile(Profile::default());
-                    self.dirty = true;
-                }
-                if ui.button("保存").clicked() {
-                    let result = self.save_profile(false);
-                    self.report(result);
-                }
-                if ui.button("另存为新预设").clicked() {
-                    let result = self.save_profile(true);
-                    self.report(result);
-                }
-                if self.dirty && ui.button("还原未保存修改").clicked() {
-                    let id = self.io.state.selected_profile_id.clone();
-                    self.dirty = false;
-                    self.select_profile(&id);
-                }
-                if ui
-                    .add_enabled(
-                        self.io.state.profiles.len() > 1 && !self.dirty,
-                        Button::new("删除预设"),
-                    )
-                    .clicked()
-                {
-                    self.prompt = Some(Prompt::DeletePreset);
-                }
-            });
-            ui.columns(2, |columns| {
-                let ui = &mut columns[0];
-                ui.label("预设名称");
-                self.dirty |= ui.text_edit_singleline(&mut self.profile.name).changed();
-                ui.label("学习目标");
-                self.dirty |= ui
-                    .add(TextEdit::multiline(&mut self.profile.goal).desired_rows(2))
-                    .changed();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("每节分钟");
-                    self.dirty |= ui
-                        .add(egui::DragValue::new(&mut self.profile.lesson_minutes).range(1..=240))
-                        .changed();
-                    ui.label("课数");
-                    self.dirty |= ui
-                        .add(egui::DragValue::new(&mut self.profile.lesson_count).range(1..=12))
-                        .changed();
-                    ui.label("课间分钟");
-                    self.dirty |= ui
-                        .add(egui::DragValue::new(&mut self.profile.break_minutes).range(0..=60))
-                        .changed();
-                });
-                self.dirty |= ui
-                    .checkbox(&mut self.profile.free_break, "课间休息自由使用电脑")
-                    .changed();
-                self.dirty |= ui
-                    .checkbox(&mut self.profile.sound, "阶段切换提示音")
-                    .changed();
-                ui.add_enabled_ui(self.profile.sound, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        egui::ComboBox::from_id_salt("reminder-tone")
-                            .selected_text(self.profile.tone.label())
-                            .show_ui(ui, |ui| {
-                                for tone in crate::sound::Tone::ALL {
-                                    self.dirty |= ui
-                                        .selectable_value(
-                                            &mut self.profile.tone,
-                                            tone,
-                                            tone.label(),
-                                        )
-                                        .changed();
-                                }
-                            });
-                        if ui
-                            .add_enabled(self.profile.volume > 0, Button::new("试听"))
-                            .clicked()
-                        {
-                            self.profile.tone.play(self.profile.volume);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("音量");
-                        self.dirty |= ui
-                            .add(egui::Slider::new(&mut self.profile.volume, 0..=100).suffix("%"))
-                            .changed();
-                    });
-                });
-                ui.separator();
-                ui.label("软件白名单 · 每行一个 exe 路径");
-                self.dirty |= ui
-                    .add(
-                        TextEdit::multiline(&mut self.app_text)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(4),
-                    )
-                    .changed();
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(!self.busy, Button::new("添加软件"))
-                        .clicked()
-                    {
-                        self.worker(&ctx, || {
-                            Ok(rfd::FileDialog::new()
-                                .add_filter("Windows 程序", &["exe"])
-                                .pick_file()
-                                .map_or(FileResult::Cancelled, FileResult::App))
-                        });
-                    }
-                    if ui.button("查找正在运行的程序").clicked() {
-                        self.apps = platform::running_apps().into_iter().collect();
-                        self.show_running = true;
-                    }
-                });
-                let ui = &mut columns[1];
-                ui.label("网页白名单 · 每行一个域名或网址");
-                self.dirty |= ui
-                    .add(
-                        TextEdit::multiline(&mut self.site_text)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(9),
-                    )
-                    .changed();
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut self.url_to_test)
-                            .hint_text("输入要测试的网址")
-                            .desired_width(230.0),
-                    );
-                    if ui.button("测试规则").clicked() {
-                        let result = self
-                            .valid_draft()
-                            .map(|profile| study::allowed_site(&self.url_to_test, &profile.sites));
-                        if let Some(allowed) = self.report(result) {
-                            self.toast = if allowed {
-                                "此网址允许访问。"
-                            } else {
-                                "此网址会被拦回。"
-                            }
-                            .into();
-                        }
-                    }
-                });
-                if ui.button("开始前检查").clicked() {
-                    let result = self
-                        .valid_draft()
-                        .and_then(|profile| self.preflight(&profile));
-                    if self.report(result).is_some() {
-                        self.toast = "开始前检查通过。".into();
-                    }
-                }
-            });
-        });
-        if self.show_running {
-            let mut open = self.show_running;
-            let mut added = None;
-            egui::Window::new("添加正在运行的软件")
-                .open(&mut open)
-                .show(&ctx, |ui| {
-                    ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                        for path in &self.apps {
-                            if ui
-                                .button(platform::basename(path))
-                                .on_hover_text(path)
-                                .clicked()
-                            {
-                                added = Some(path.clone());
-                            }
-                        }
-                    });
-                });
-            self.show_running = open && added.is_none();
-            if let Some(path) = added {
-                self.add_app(&path);
-            }
-        }
-    }
-
     fn settings(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.heading("外观");
@@ -1200,7 +928,7 @@ impl App {
         }
         let mut floating = self.io.state.show_floating;
         let mut topmost = self.io.state.floating_topmost;
-        let change = ui.checkbox(&mut floating, "显示倒计时浮窗").changed()
+        let change = ui.checkbox(&mut floating, "显示计时浮窗").changed()
             | ui.checkbox(&mut topmost, "浮窗置顶").changed();
         if change {
             let result = self.transaction(|state| {
@@ -1431,11 +1159,11 @@ impl App {
             return;
         };
         let label = session_label(session);
-        let clock = time_text(session.remaining);
+        let clock = time_text(session.clock());
         let paused = session.paused;
-        let progress = session.progress();
+        let progress = (!session.profile.open_ended).then(|| session.progress());
         let mut builder = egui::ViewportBuilder::default()
-            .with_title("Study Focus · 倒计时")
+            .with_title("Study Focus · 学习计时")
             .with_inner_size([340.0, 175.0])
             .with_resizable(false)
             .with_window_level(if self.io.state.floating_topmost {
@@ -1459,15 +1187,22 @@ impl App {
                 egui::CentralPanel::default().show(float, |ui| {
                     ui.weak(&label);
                     ui.label(RichText::new(&clock).monospace().size(33.0).strong());
-                    ui.add(egui::ProgressBar::new(progress as f32));
+                    if let Some(p) = progress {
+                        ui.add(egui::ProgressBar::new(p as f32));
+                    }
                     ui.horizontal(|ui| {
                         for (name, key) in [
-                            (if paused { "继续" } else { "暂停" }, 1),
-                            ("主窗口", 2),
                             ("截图", 3),
                             ("笔记", 4),
+                            (if paused { "继续" } else { "暂停" }, 1),
+                            ("主窗口", 2),
                         ] {
-                            if ui.button(name).clicked() {
+                            let b = if key == 3 {
+                                home::primary(name)
+                            } else {
+                                Button::new(name)
+                            };
+                            if ui.add(b).clicked() {
                                 action = Some(key);
                             }
                         }
@@ -1535,6 +1270,21 @@ fn time_text(seconds: f64) -> String {
 }
 
 fn session_label(session: &study::Session) -> String {
+    if session.profile.open_ended {
+        return format!(
+            "自由学习 · {} · {}",
+            if session.paused {
+                "已暂停"
+            } else {
+                "正计时"
+            },
+            if session.strict() {
+                "强制模式"
+            } else {
+                "温和模式"
+            }
+        );
+    }
     format!(
         "{} · 第 {}/{} 节 · {}{} · {}",
         session.profile.name,
@@ -1678,11 +1428,14 @@ impl App {
                 _ => "进行中",
             };
             ui.label(format!(
-                "{}  ·  {name}  ·  {:.1} 分钟  ·  {}/{} 节  ·  {status}",
+                "{}  ·  {name}  ·  {:.1} 分钟  ·  {}  ·  {status}",
                 record.started_at.format("%Y-%m-%d %H:%M"),
                 record.focus_seconds / 60.0,
-                record.completed_lessons,
-                record.planned_lessons
+                if record.planned_lessons == 0 {
+                    "自由学习".into()
+                } else {
+                    format!("{}/{} 节", record.completed_lessons, record.planned_lessons)
+                }
             ));
             if !record.goal.is_empty() {
                 ui.weak(&record.goal);
@@ -1946,7 +1699,10 @@ impl App {
                 let mut next = self.io.library.clone();
                 if let Some(saved) = next.notes.iter_mut().find(|saved| saved.id == note.id) {
                     saved.is_deleted = !saved.is_deleted;
-                    if !saved.is_deleted && saved.image_file.is_some() {
+                    if !saved.is_deleted {
+                        for group in &mut next.removed {
+                            group.ids.retain(|id| id != &note.id);
+                        }
                         next.titles.entry(saved.title.clone()).or_default();
                         if next.current_title.is_empty() {
                             next.current_title = saved.title.clone();
@@ -2014,52 +1770,60 @@ impl App {
         let mut cancel = false;
         egui::Modal::new(egui::Id::new("note-editor")).show(ctx, |ui| {
             ui.set_min_width(480.0);
-            ui.heading(if draft.image.is_some() {
-                "保存截图与备注"
+            ui.heading(if draft.note.image_file.is_some() {
+                "编辑截图与备注"
             } else {
                 "学习笔记"
             });
-            ScrollArea::vertical().max_height(445.0).show(ui, |ui| {
-                ui.label("标题");
-                ui.add(
-                    TextEdit::singleline(&mut draft.note.title)
-                        .char_limit(160)
-                        .desired_width(470.0),
-                );
-                let before = draft.note.profile_id.clone();
-                profile_combo(
-                    ui,
-                    "note-profile",
-                    &mut draft.note.profile_id,
-                    &self.io.state.profiles,
-                    false,
-                );
-                if before != draft.note.profile_id
-                    && let Some(profile) = self
-                        .io
-                        .state
-                        .profiles
-                        .iter()
-                        .find(|profile| profile.id == draft.note.profile_id)
-                {
-                    draft.note.profile_name = profile.name.clone();
-                    draft.note.session_id = None;
-                    draft.note.lesson = None;
-                }
-                ui.label("标签（逗号分隔）");
-                ui.add(TextEdit::singleline(&mut draft.tags).desired_width(470.0));
-                ui.label("笔记正文");
-                ui.add(
-                    TextEdit::multiline(&mut draft.note.body)
-                        .desired_width(470.0)
-                        .desired_rows(6),
-                );
-                ui.label("来源链接（可选）");
-                ui.add(TextEdit::singleline(&mut draft.note.source_url).desired_width(470.0));
-                if let Some(preview) = &draft.preview {
-                    fit_image(ui, preview, 205.0);
-                }
-            });
+            ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 160.).min(445.))
+                .show(ui, |ui| {
+                    ui.label("标题");
+                    self.title_picker(ui, &mut draft.note);
+                    ui.add(
+                        TextEdit::singleline(&mut draft.note.title)
+                            .char_limit(160)
+                            .desired_width(470.0),
+                    );
+                    self.topic_picker(ui, &mut draft.note);
+                    let before = draft.note.profile_id.clone();
+                    profile_combo(
+                        ui,
+                        "note-profile",
+                        &mut draft.note.profile_id,
+                        &self.io.state.profiles,
+                        false,
+                    );
+                    if before != draft.note.profile_id
+                        && let Some(profile) = self
+                            .io
+                            .state
+                            .profiles
+                            .iter()
+                            .find(|profile| profile.id == draft.note.profile_id)
+                    {
+                        draft.note.profile_name = profile.name.clone();
+                        draft.note.session_id = None;
+                        draft.note.lesson = None;
+                    }
+                    ui.label("标签（逗号分隔）");
+                    ui.add(TextEdit::singleline(&mut draft.tags).desired_width(470.0));
+                    ui.label(if draft.note.image_file.is_some() {
+                        "截图备注"
+                    } else {
+                        "笔记正文"
+                    });
+                    ui.add(
+                        TextEdit::multiline(&mut draft.note.body)
+                            .desired_width(470.0)
+                            .desired_rows(6),
+                    );
+                    ui.label("来源链接（可选）");
+                    ui.add(TextEdit::singleline(&mut draft.note.source_url).desired_width(470.0));
+                    if let Some(preview) = &draft.preview {
+                        fit_image(ui, preview, 205.0);
+                    }
+                });
             ui.horizontal(|ui| {
                 save = ui.button("保存资料").clicked();
                 cancel = ui.button("放弃编辑").clicked();
@@ -2094,6 +1858,7 @@ impl App {
             .map(str::to_owned)
             .collect();
         note.updated_at = Local::now();
+        note.topic = note.topic.trim().to_owned();
         note.validate()?;
         let new_image = draft
             .image
@@ -2113,17 +1878,18 @@ impl App {
             ensure!(next.notes.len() < 20_000, "资料数量已达上限");
             next.notes.push(note.clone());
         }
-        if note.image_file.is_some() {
-            next.titles.entry(note.title.clone()).or_default();
-            next.current_title = note.title.clone();
-        }
+        next.register(&note);
+        next.current_title = note.title.clone();
         if let Err(error) = next.save(&dir) {
             if let Some(image) = new_image {
                 let _ = fs::remove_file(dir.join("images").join(image));
             }
             return Err(error);
         }
-        self.albums.browse_all = note.image_file.is_none();
+        self.albums.browse_all = false;
+        if self.albums.map {
+            self.albums.filter = note.topic.clone();
+        }
         self.current_note = Some(note.id);
         self.image_preview = None;
         self.io.library = next;
@@ -2131,57 +1897,91 @@ impl App {
         Ok(())
     }
 
+    fn accept_crop(&mut self, ctx: &egui::Context, note: Note, cropped: RgbaImage) {
+        let id = note.id.clone();
+        self.set_draft(ctx, note, Some(cropped));
+        if !self.io.library.current_title.is_empty()
+            && let Some(mut draft) = self.draft.take()
+        {
+            match self.save_note(&draft) {
+                Ok(()) => self.home.last_shot = Some((id, Instant::now())),
+                Err(e) => {
+                    draft.error = format!("自动保存失败：{e:#}");
+                    self.draft = Some(draft);
+                }
+            }
+        }
+    }
     fn draw_crop(&mut self, ctx: &egui::Context) {
         let Some(mut capture) = self.capture.take() else {
             return;
         };
-        let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        let cancel = ctx.input(|input| {
+            input.key_pressed(egui::Key::Escape) || input.pointer.secondary_clicked()
+        });
         let mut crop = None;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("拖动选择截图区域");
-                if ui.button("取消").clicked() {
-                    cancel = true;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let space = ui.available_size();
+                let size = capture.texture.size_vec2();
+                let factor = (space.x / size.x).min(space.y / size.y).max(0.01);
+                let response = ui.add(
+                    egui::Image::new(&capture.texture)
+                        .fit_to_exact_size(size * factor)
+                        .sense(egui::Sense::drag())
+                        .maintain_aspect_ratio(true),
+                );
+                let response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
+                if capture.first.is_none() {
+                    let center = response.rect.center_top() + egui::vec2(0., 30.);
+                    ui.painter().rect_filled(
+                        egui::Rect::from_center_size(center, egui::vec2(370., 38.)),
+                        12,
+                        Color32::from_black_alpha(190),
+                    );
+                    ui.painter().text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        "拖动框选，松开保存   ·   右键或 Esc 取消",
+                        egui::FontId::proportional(16.),
+                        Color32::WHITE,
+                    );
+                }
+                let position = ui.input(|input| input.pointer.interact_pos());
+                if response.drag_started() {
+                    capture.first = ui.input(|input| input.pointer.press_origin());
+                }
+                if let (Some(first), Some(position)) = (capture.first, position) {
+                    let visible =
+                        egui::Rect::from_two_pos(first, position).intersect(response.rect);
+                    ui.painter().rect_stroke(
+                        visible,
+                        0.0,
+                        egui::Stroke::new(2.0_f32, Color32::from_rgb(73, 193, 255)),
+                        egui::StrokeKind::Inside,
+                    );
+                    if response.drag_stopped() {
+                        crop = crop_rect(
+                            response.rect,
+                            visible,
+                            capture.frame.width(),
+                            capture.frame.height(),
+                        );
+                        capture.first = None;
+                    }
                 }
             });
-            let space = ui.available_size();
-            let size = capture.texture.size_vec2();
-            let factor = (space.x / size.x).min(space.y / size.y).max(0.01);
-            let response = ui.add(
-                egui::Image::new(&capture.texture)
-                    .fit_to_exact_size(size * factor)
-                    .sense(egui::Sense::drag())
-                    .maintain_aspect_ratio(true),
-            );
-            let position = ui.input(|input| input.pointer.interact_pos());
-            if response.drag_started() {
-                capture.first = ui.input(|input| input.pointer.press_origin());
-            }
-            if let (Some(first), Some(position)) = (capture.first, position) {
-                let visible = egui::Rect::from_two_pos(first, position).intersect(response.rect);
-                ui.painter().rect_stroke(
-                    visible,
-                    0.0,
-                    egui::Stroke::new(2.0_f32, Color32::from_rgb(73, 193, 255)),
-                    egui::StrokeKind::Inside,
-                );
-                if response.drag_stopped() {
-                    crop = crop_rect(
-                        response.rect,
-                        visible,
-                        capture.frame.width(),
-                        capture.frame.height(),
-                    );
-                    capture.first = None;
-                }
-            }
-        });
+        if cancel || crop.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            ctx.request_repaint();
+        }
         if cancel {
             return;
         }
         if let Some((x, y, width, height)) = crop {
             let cropped = image::imageops::crop_imm(&capture.frame, x, y, width, height).to_image();
-            self.set_draft(ctx, capture.note, Some(cropped));
+            self.accept_crop(ctx, capture.note, cropped);
         } else {
             self.capture = Some(capture);
         }
@@ -2253,6 +2053,7 @@ fn history_csv(records: Vec<study::Record>) -> Result<FileResult> {
         "休息分钟",
         "完成课节",
         "计划课节",
+        "计时方式",
         "分心提醒",
         "状态",
     ])?;
@@ -2265,6 +2066,11 @@ fn history_csv(records: Vec<study::Record>) -> Result<FileResult> {
             format!("{:.2}", record.break_seconds / 60.0),
             record.completed_lessons.to_string(),
             record.planned_lessons.to_string(),
+            if record.planned_lessons == 0 {
+                "自由学习".to_string()
+            } else {
+                "定时课程".to_string()
+            },
             record.distractions.to_string(),
             csv_text(&record.status),
         ])?;

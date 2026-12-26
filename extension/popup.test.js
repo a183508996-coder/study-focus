@@ -21,6 +21,11 @@ test('popup shows lesson, phase, pause, countdown and offline state', async () =
     refresh(); await settle();
     assert.equal(node('#phase').textContent, '第 2/4 节 · 课间休息 · 已暂停');
     assert.equal(node('#timer').textContent, '00:09');
+    response = {phase:'study',openEnded:true,elapsedSeconds:125};
+    refresh();await settle();
+    assert.equal(node('#phase').textContent,'自由学习 · 正计时');
+    assert.equal(node('#timer').textContent,'02:05');
+    assert.equal(node('#progress').hidden,true);
     response = { error: '连接失败' }; refresh(); await settle();
     assert.equal(node('#phase').textContent, '连接失败');
     assert.equal(node('#timer').textContent, '00:00');
